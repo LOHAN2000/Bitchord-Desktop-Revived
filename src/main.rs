@@ -30,6 +30,7 @@ mod innertube;
 mod jsc;
 mod lastfm;
 mod link;
+mod mochy_link;
 mod listening;
 mod local;
 mod logging;
