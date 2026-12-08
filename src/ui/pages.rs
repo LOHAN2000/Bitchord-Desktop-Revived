@@ -2345,11 +2345,12 @@ fn settings_account(app: &mut App, ui: &mut Ui) {
             app.go(Page::Jam);
         }
         divider(ui);
-        let connect_desc = match app.connect.active_remote_name() {
-            Some(phone) => format!("Connected to {phone} · control PC playback over local Wi-Fi or Tailscale."),
-            None => "Pair BitChord Android over local Wi-Fi or Tailscale with PIN and QR code to control PC playback.".to_owned(),
+        let connect_desc = match (app.connect.active_remote_name(), app.connect.link.state().devices.first()) {
+            (_, Some(phone)) => format!("Paired with {} · steer each other, swap likes and stream files over Wi-Fi.", phone.name),
+            (Some(phone), None) => format!("Connected to {phone} · control PC playback over local Wi-Fi or Tailscale."),
+            (None, None) => "Pair a Mochy phone or BitChord Android over local Wi-Fi to control playback from it, and steer the phone from here.".to_owned(),
         };
-        if open_row(ui, "Connect (LAN Remote)", &connect_desc) {
+        if open_row(ui, "Device integration", &connect_desc) {
             app.go(Page::Connect);
         }
     });
@@ -4319,9 +4320,10 @@ pub(super) fn play_on_menu(app: &mut App, btn: &egui::Response, width: f32) {
             }
             ui.add_space(4.0);
             divider(ui);
-            let connect_label = match app.connect.active_remote_name() {
-                Some(phone) => format!("Remote: {phone}"),
-                None => "Connect (LAN Remote)".to_owned(),
+            let connect_label = match (app.connect.active_remote_name(), app.connect.link.state().remote.as_ref().map(|r| r.name.clone())) {
+                (Some(phone), _) => format!("Remote: {phone}"),
+                (None, Some(phone)) => format!("Steering {phone}"),
+                (None, None) => "Devices".to_owned(),
             };
             if option_row_marked(ui, &connect_label, Some(theme::icon::LINK), false).clicked() {
                 app.actions.push(Action::Go(Page::Connect));

@@ -1024,7 +1024,7 @@ pub struct App {
     wayland: bool,
     /// Listen together: the room we're in, if any.
     jam: jam::Session,
-    /// BitChord LAN Connect host & UI state.
+    /// BitChord LAN Connect host & UI state, and the Mochy Link hub.
     connect: connect::ConnectUi,
     /// Listen together: the relay to use; empty for the app's own.
     jam_server: String,
