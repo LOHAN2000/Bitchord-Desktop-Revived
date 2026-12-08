@@ -4281,6 +4281,39 @@ pub(super) fn play_on_menu(app: &mut App, btn: &egui::Response, width: f32) {
                     ui.close();
                 }
             }
+            // The paired phones this computer can hand its music to (Mochy Link).
+            let link = app.connect.link.state();
+            let steering = link.remote.as_ref().map(|r| r.id.clone());
+            let devices: Vec<crate::mochy_link::DeviceView> =
+                link.devices.iter().filter(|d| d.kind != "tv" && d.remote_control).cloned().collect();
+            if !devices.is_empty() {
+                super::nowplaying::menu_divider(ui);
+                super::nowplaying::menu_caption(ui, "On your devices");
+                for d in &devices {
+                    let steered = steering.as_deref() == Some(d.id.as_str());
+                    let detail = if steered {
+                        "Playing there"
+                    } else if d.live {
+                        "Around, tap to play there"
+                    } else {
+                        "Not around right now"
+                    };
+                    if phone_row(ui, &d.name, detail, steered, d.live).clicked() {
+                        if steered {
+                            continue;
+                        }
+                        if !d.live {
+                            app.toast(format!("{} isn't around. Open Mochy there and try again.", d.name));
+                            continue;
+                        }
+                        // What plays here moves over from the same spot in the same song.
+                        let songs = app.current().map(|_| app.queue.tracks.clone()).unwrap_or_default();
+                        app.connect.link.hand_over(&d.id, songs, app.queue.index.unwrap_or(0), app.resume_at.unwrap_or_else(|| app.audio.status.position_smooth()).as_secs_f64());
+                        app.toast(format!("Playing on {}.", d.name));
+                        ui.close();
+                    }
+                }
+            }
             super::nowplaying::menu_divider(ui);
             super::nowplaying::menu_caption(ui, "On your network");
             // Speakers need the network looked over, which the firewall may ask about:
@@ -4436,6 +4469,27 @@ pub(super) fn option_row(ui: &mut Ui, label: &str, selected: bool) -> egui::Resp
 }
 
 /// An option with an icon before it (an AirPlay speaker's).
+/// One of the paired phones as a place to play (Mochy Link): its icon, name and
+/// state, with a check on the one playing now.
+fn phone_row(ui: &mut Ui, name: &str, detail: &str, picked: bool, reachable: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+    let resp = widgets::named(resp, name).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
+    if h > 0.0 || picked {
+        ui.painter().rect_filled(rect, 8.0, theme::glass(0.05 * picked as u8 as f32 + 0.08 * h));
+    }
+    let fade = if reachable { theme::text() } else { theme::text_faint() };
+    super::connect::link_icon(ui, pos2(rect.left() + 20.0, rect.center().y), "phone", 15.0, fade);
+    widgets::text_at(ui, pos2(rect.left() + 38.0, rect.center().y - 9.0), name, theme::semibold(13.5), fade, rect.width() - 80.0);
+    let detail_g = ui.painter().layout_no_wrap(detail.to_owned(), theme::regular(11.5), theme::text_faint());
+    if picked {
+        widgets::icon_at(ui, pos2(rect.right() - 16.0, rect.center().y), theme::icon::CHECK, 14.0, theme::text());
+    } else {
+        ui.painter().galley(pos2(rect.right() - 16.0 - detail_g.size().x, rect.center().y - detail_g.size().y / 2.0), detail_g, theme::text_faint());
+    }
+    resp
+}
+
 fn option_row_marked(ui: &mut Ui, label: &str, mark: Option<char>, selected: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
     let resp = widgets::named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);

@@ -188,6 +188,8 @@ fn tick_connect(app: &mut App, ctx: &egui::Context) {
 }
 
 fn tick_link(app: &mut App) {
+    // The steered phone comes first: what plays decides everything else this frame.
+    app.steer_follow();
     for event in app.connect.link.take_events() {
         match event {
             LinkEvent::Command(cmd) => apply_link_command(app, cmd),
@@ -215,11 +217,13 @@ fn tick_link(app: &mut App) {
         }
     }
 
-    // What a steering phone reads: the song, where it is, what's lined up.
-    let shown = app.shown().cloned();
+    // What a steering phone reads: the song, where it is, what's lined up. While this
+    // computer steers a phone of its own, it says nothing — a phone that is itself
+    // steering something mustn't pass the songs on again.
+    let shown = if app.steered().is_some() { None } else { app.shown().cloned() };
     let mirror = PlayerMirror {
         song: shown.clone(),
-        playing: app.playing(),
+        playing: app.steered().is_none() && app.playing(),
         position: app
             .resume_at
             .unwrap_or_else(|| app.audio.status.position_smooth())

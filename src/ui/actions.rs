@@ -7,6 +7,7 @@ use crate::backend::{LinkUse, Req};
 use crate::link::Link;
 use crate::model::{Target, Track};
 
+use super::steer::steer_spot;
 use super::lists::{self, LIBRARY_SONGS, LIKED_MUSIC};
 use super::queue::QueueFill;
 use super::undo::Undo;
@@ -52,10 +53,18 @@ impl App {
                 self.toggle()
             }
             Action::PlayFound(tracks) => {
+                if self.steered().is_some() {
+                    self.connect.link.remote_play_async(tracks, 0, 0.0, "play");
+                    return;
+                }
                 self.queue_source = None;
                 self.play_list(tracks, 0);
             }
             Action::Play(tracks, i) => {
+                if self.steered().is_some() {
+                    self.connect.link.remote_play_async(tracks, i, 0.0, "play");
+                    return;
+                }
                 // Play buttons and rows live on the page they play from.
                 self.queue_source = match &self.page {
                     Page::Album(id) => Some(Target::Album(id.clone())),
@@ -116,6 +125,10 @@ impl App {
             Action::OpenLink(link, queue) => self.open_link(link, queue),
             Action::PlayNext(t) | Action::Enqueue(t) | Action::QueueInsert { track: t, .. } if self.explicit_hidden(&t) => {}
             Action::PlayNext(t) => {
+                if self.steered().is_some() {
+                    self.connect.link.remote_play_async(vec![t], 0, 0.0, "next");
+                    return;
+                }
                 let start = self.queue.play_next(t);
                 self.toast("Playing next");
                 if start {
@@ -125,6 +138,10 @@ impl App {
                 }
             }
             Action::Enqueue(t) => {
+                if self.steered().is_some() {
+                    self.connect.link.remote_play_async(vec![t], 0, 0.0, "queue");
+                    return;
+                }
                 let start = self.queue.enqueue(t);
                 self.toast("Added to queue");
                 if start {
@@ -133,6 +150,10 @@ impl App {
             }
             Action::Go(p) => self.go(p),
             Action::QueueJump(i) => {
+                if let Some(spot) = self.steered().and_then(|r| steer_spot(&r, i)) {
+                    self.connect.link.remote_queue("jump", spot);
+                    return;
+                }
                 self.drop_pending_play();
                 self.queue.index = Some(i);
                 self.queue.drop_explicit();
@@ -140,6 +161,10 @@ impl App {
                 self.play_current();
             }
             Action::QueueRemove(i) => {
+                if let Some(spot) = self.steered().and_then(|r| steer_spot(&r, i)) {
+                    self.connect.link.remote_queue("remove", spot);
+                    return;
+                }
                 if let Some(saved) = self.queue.remove(i) {
                     self.toast_undo("Removed from queue", Undo::Queue(saved));
                     self.prefetch_next();
@@ -193,6 +218,10 @@ impl App {
                 self.lyric_view.resume();
             }
             Action::Like(t, like) => {
+                if self.steered().is_some() && self.current_id() == Some(t.id.as_str()) {
+                    self.connect.link.remote_command(serde_json::json!({ "action": "like", "value": like }));
+                    return;
+                }
                 if !self.logged_in {
                     self.toast("Sign in to like songs");
                     return;

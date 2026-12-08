@@ -1081,6 +1081,11 @@ impl App {
     }
 
     pub(super) fn next(&mut self) {
+        // A phone is steered: the skip goes there, this computer's queue waits aside.
+        if self.steered().is_some() {
+            self.connect.link.remote_command(serde_json::json!({ "action": "next" }));
+            return;
+        }
         if self.jam.locked() {
             return self.toast("Only the host can change the party");
         }
@@ -1091,6 +1096,10 @@ impl App {
     }
 
     pub(super) fn prev(&mut self) {
+        if self.steered().is_some() {
+            self.connect.link.remote_command(serde_json::json!({ "action": "previous" }));
+            return;
+        }
         if self.jam.locked() {
             return self.toast("Only the host can change the party");
         }
@@ -1104,6 +1113,10 @@ impl App {
     }
 
     pub(super) fn seek_to(&mut self, at: Duration) {
+        if self.steered().is_some() {
+            self.connect.link.remote_command(serde_json::json!({ "action": "seek", "position": at.as_millis() as i64 }));
+            return;
+        }
         self.seek_wheel_seeked(at.as_secs_f32());
         // A needle this device moved is the room's to hear about; `publish` keeps telling
         // it until the room agrees. Only hand seeks come through here — the sync's own
@@ -1122,6 +1135,11 @@ impl App {
     }
 
     pub(super) fn toggle(&mut self) {
+        // While steering, play and pause are the phone's.
+        if self.steered().is_some() {
+            self.connect.link.remote_command(serde_json::json!({ "action": "toggle" }));
+            return;
+        }
         if self.queue.index.is_none() {
             return;
         }
@@ -1154,6 +1172,12 @@ impl App {
     /// Shuffle up next, or back to the original order: a toggle, so a playlist or album
     /// can return to its sequence.
     pub(super) fn shuffle_toggle(&mut self) {
+        // The steered phone shuffles its own queue, and the button shows its answer.
+        if let Some(remote) = self.steered() {
+            let on = !remote.shuffle;
+            self.connect.link.remote_command(serde_json::json!({ "action": "shuffle", "value": on }));
+            return;
+        }
         if self.jam.locked() {
             return self.toast("Only the host can shuffle the party");
         }
