@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Sense, Ui, pos2, vec2};
 
-use super::pages::{divider, section_label, settings_card, setting_row, toggle};
+use super::pages::{divider, settings_card};
 use super::widgets::pill;
 use super::{App, Repeat};
 use crate::connect::{
@@ -29,6 +29,8 @@ enum DevicesSub {
     Main,
     Add,
     Detail(String),
+    /// One of the BitChord Android companion's paired clients, by its id.
+    AndroidDetail(String),
 }
 
 /// How many phone commands one frame applies before leaving the rest queued: a phone
@@ -729,7 +731,11 @@ pub fn page(app: &mut App, ui: &mut Ui) {
         ui.vertical(|ui| {
             ui.set_width(w);
             if !app.connect.device_name_synced {
-                app.connect.device_name_draft = app.connect.link.name();
+                // One name for everything: what the Android companion already had
+                // set for it, or the link's own.
+                let android_name = app.connect.host.snapshot().device_name;
+                let shown = if android_name.trim().is_empty() { app.connect.link.name() } else { android_name };
+                app.connect.device_name_draft = shown;
                 app.connect.device_name_synced = true;
             }
             match app.connect.sub.clone() {
@@ -746,6 +752,12 @@ pub fn page(app: &mut App, ui: &mut Ui) {
                         app.connect.reset_sub();
                     }
                     render_detail(app, ui, &dev_id);
+                }
+                DevicesSub::AndroidDetail(client_id) => {
+                    if back_button(ui, "dev-back", "Device integration") {
+                        app.connect.reset_sub();
+                    }
+                    render_android_detail(app, ui, &client_id);
                 }
             }
         });
@@ -766,22 +778,26 @@ fn render_main(app: &mut App, ui: &mut Ui) {
     painter.galley(pos, g, theme::text());
     ui.add_space(8.0);
 
-    // The devices this computer is paired with, each with its control pill.
+    // One list of everything paired with this computer: the Mochy phones it steers
+    // and is steered by, and the BitChord Android companion's clients.
     let state = app.connect.link.state();
+    let snap = app.connect.host.snapshot();
     let steering = state.remote.as_ref().map(|r| r.id.clone());
-    if !state.devices.is_empty() {
+    if !state.devices.is_empty() || !snap.paired_clients.is_empty() {
         section_label_devices(ui, "my cool device");
         card_group(ui, |ui| {
-            for (idx, dev) in state.devices.iter().enumerate() {
-                if idx > 0 {
+            let mut divider_before = false;
+            for dev in &state.devices {
+                if divider_before {
                     row_divider(ui);
                 }
+                divider_before = true;
                 let steered = steering.as_deref() == Some(dev.id.as_str());
                 let mut open_detail = false;
                 let mut flip_control = false;
                 device_row(
                     ui,
-                    egui::Id::new(("dev-row", idx)),
+                    egui::Id::new(("dev-row", &dev.id)),
                     dev,
                     steered,
                     &mut open_detail,
@@ -797,6 +813,19 @@ fn render_main(app: &mut App, ui: &mut Ui) {
                     } else {
                         app.connect.link.remote_start_async(&dev.id);
                     }
+                }
+            }
+            for client in &snap.paired_clients {
+                if divider_before {
+                    row_divider(ui);
+                }
+                divider_before = true;
+                let live = snap.connected_clients.iter().find(|c| c.client_id == client.client_id);
+                let mut open_detail = false;
+                android_client_row(ui, egui::Id::new(("dev-android", client.client_id.clone())), client, live, &mut open_detail);
+                if open_detail {
+                    app.connect.sub = DevicesSub::AndroidDetail(client.client_id.clone());
+                    app.connect.confirm_unlink = None;
                 }
             }
         });
@@ -816,7 +845,8 @@ fn render_main(app: &mut App, ui: &mut Ui) {
         ui.label(RichText::new(msg).font(theme::regular(12.5)).color(color));
     }
 
-    // This computer's own name, and whether its song files are offered to phones.
+    // This computer, all of it: one name for every end, the Android companion's
+    // switch, and whether its song files are offered to phones.
     section_label_devices(ui, "Options");
     settings_card(ui, |ui| {
         let link_name = app.connect.link.name();
@@ -825,32 +855,21 @@ fn render_main(app: &mut App, ui: &mut Ui) {
             ui.label(RichText::new("This computer").font(theme::semibold(13.5)).color(theme::text()));
             ui.add_space(6.0);
             input_box(ui, &mut app.connect.device_name_draft, &link_name, 40, ui.available_width() - 150.0);
-            let changed = app.connect.device_name_draft.trim() != link_name.trim();
+            let changed = app.connect.device_name_draft.trim() != link_name.trim()
+                || app.connect.device_name_draft.trim() != snap.device_name.trim();
             if action_pill(ui, egui::Id::new("dev-name-save"), "Save", false, changed).clicked() && changed {
                 let name = app.connect.device_name_draft.trim().to_owned();
-                app.connect.link.update_self(Some(name), None);
+                // Both ends know this computer by the same name.
+                app.connect.link.update_self(Some(name.clone()), None);
+                match app.connect.host.set_device_name(&name) {
+                    Ok(saved) => app.connect.device_name_draft = saved,
+                    Err(err) => app.toast(format!("Failed to save PC name: {err}")),
+                }
                 app.toast("Updated device name.");
             }
         });
         ui.add_space(6.0);
         divider(ui);
-        let mut share = app.connect.link.share_local_files();
-        toggle_row(ui, egui::Id::new("dev-share-local"), Some("music"), "Share local files", &mut share);
-        if share != app.connect.link.share_local_files() {
-            app.connect.link.update_self(None, Some(share));
-        }
-        ui.add_space(6.0);
-    });
-
-    // The BitChord Android companion, as it was, in the same dress.
-    section_label_devices(ui, "BitChord Android");
-    render_android(app, ui);
-}
-
-fn render_android(app: &mut App, ui: &mut Ui) {
-    let snap = app.connect.host.snapshot();
-
-    settings_card(ui, |ui| {
         let status_line = if let Some(err) = &snap.last_error {
             format!("Error: {err}")
         } else if !snap.enabled {
@@ -862,13 +881,12 @@ fn render_android(app: &mut App, ui: &mut Ui) {
         } else {
             "Starting server…".to_owned()
         };
-
         let mut enabled = snap.enabled;
         toggle_row_with_note(
             ui,
             egui::Id::new("connect-toggle"),
             Some("link"),
-            "Allow remote control on local network",
+            "BitChord Android remote control",
             &status_line,
             &mut enabled,
         );
@@ -884,187 +902,12 @@ fn render_android(app: &mut App, ui: &mut Ui) {
             }
         }
         divider(ui);
-        // The name row: the description sits under the label, the field and its save on
-        // their own right edge, so the three never crowd each other.
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
-        let painter = ui.painter();
-        let title = painter.layout_no_wrap("PC name shown on Android".to_owned(), theme::bold(14.0), theme::text());
-        let desc = painter.layout("How this computer appears in BitChord Android's Audio Output & Connect screens.".to_owned(), theme::regular(11.5), theme::text_dim(), (rect.width() - 240.0).max(160.0));
-        painter.galley(pos2(rect.left() + 14.0, rect.top() + 12.0), title, theme::text());
-        painter.galley(pos2(rect.left() + 14.0, rect.top() + 32.0), desc, theme::text_dim());
-        let changed = app.connect.name_input.trim() != snap.device_name;
-        let field = Rect::from_min_max(pos2(rect.right() - 216.0, rect.center().y - 17.0), pos2(rect.right() - 60.0, rect.center().y + 17.0));
-        input_box(ui, &mut app.connect.name_input, "BitChord PC", 64, field.width());
-        ui.advance_cursor_after_rect(rect);
-        let save = Rect::from_min_max(pos2(rect.right() - 52.0, rect.center().y - 19.0), pos2(rect.right() - 6.0, rect.center().y + 19.0));
-        if action_pill_at(ui, egui::Id::new("connect-name-save"), save, "Save", false, changed).clicked() {
-            let name = app.connect.name_input.clone();
-            match app.connect.host.set_device_name(&name) {
-                Ok(saved) => {
-                    app.connect.name_input = saved;
-                    app.toast("Saved PC name");
-                }
-                Err(err) => app.toast(format!("Failed to save PC name: {err}")),
-            }
+        let mut share = app.connect.link.share_local_files();
+        toggle_row(ui, egui::Id::new("dev-share-local"), Some("music"), "Share local files", &mut share);
+        if share != app.connect.link.share_local_files() {
+            app.connect.link.update_self(None, Some(share));
         }
-    });
-
-    if !snap.enabled {
-        return;
-    }
-    ui.add_space(14.0);
-    settings_card(ui, |ui| {
-        ui.add_space(12.0);
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width((ui.available_width() - 168.0).max(240.0));
-                ui.label(
-                    RichText::new("Open BitChord Android → Settings → Connect (LAN Remote) or Player → Audio Output → BitChord PC, then enter this PIN.")
-                        .font(theme::regular(13.0))
-                        .color(theme::text_dim()),
-                );
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new("PAIRING PIN (SAVED ACROSS RESTARTS)")
-                        .font(theme::semibold(11.0))
-                        .color(theme::text_faint()),
-                );
-                ui.add_space(2.0);
-                let spaced_pin = format_pin_display(&snap.pin);
-                ui.label(RichText::new(spaced_pin).font(theme::bold(28.0)).color(theme::text()));
-                ui.add_space(8.0);
-
-                ui.horizontal(|ui| {
-                    input_box(ui, &mut app.connect.pin_input, "4–6 digit PIN", 6, 120.0);
-                    let dirty = app.connect.pin_input.trim() != snap.pin;
-                    if pill(ui, "Save", None, dirty).clicked() {
-                        let raw = app.connect.pin_input.clone();
-                        match app.connect.host.set_custom_pin(&raw) {
-                            Ok(saved) => {
-                                app.connect.pin_input = saved;
-                                app.connect.pin_feedback = Some(("Saved custom PIN".to_owned(), true));
-                            }
-                            Err(msg) => {
-                                app.connect.pin_feedback = Some((msg, false));
-                            }
-                        }
-                    }
-                    if pill(ui, "Random", None, false).clicked() {
-                        match app.connect.host.regenerate_pin() {
-                            Ok(next) => {
-                                app.connect.pin_input = next;
-                                app.connect.pin_feedback = Some(("Generated new saved PIN".to_owned(), true));
-                            }
-                            Err(msg) => {
-                                app.connect.pin_feedback = Some((msg, false));
-                            }
-                        }
-                    }
-                });
-
-                if let Some((msg, ok)) = &app.connect.pin_feedback {
-                    ui.add_space(4.0);
-                    let color = if *ok { GREEN } else { RED };
-                    ui.label(RichText::new(msg).font(theme::regular(12.0)).color(color));
-                }
-
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new("Manual address (LAN / Tailscale):")
-                        .font(theme::regular(12.5))
-                        .color(theme::text_dim()),
-                );
-                ui.add_space(4.0);
-                if snap.addresses.is_empty() {
-                    ui.label(
-                        RichText::new(format!("No LAN IP detected (port {})", snap.port))
-                            .font(theme::regular(13.0))
-                            .color(theme::text_dim()),
-                    );
-                } else {
-                    for addr in &snap.addresses {
-                        let full = format!("{addr}:{}", snap.port);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(&full).font(theme::semibold(13.5)).color(theme::text()));
-                            if pill(ui, "Copy", Some(icon::COPY), false).clicked() {
-                                ui.ctx().copy_text(full);
-                                app.toast("Copied address");
-                            }
-                        });
-                    }
-                }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if let Some(link) = snap.pairing_link()
-                        && pill(ui, "Copy pairing link", Some(icon::LINK), true).clicked()
-                    {
-                        ui.ctx().copy_text(link);
-                        app.toast("Copied pairing link");
-                    }
-                    if pill(ui, "Refresh IPs", None, false).clicked() {
-                        app.connect.host.refresh_addresses();
-                    }
-                });
-            });
-
-            if let Some(link) = snap.pairing_link() {
-                ui.add_space(12.0);
-                ui.vertical_centered(|ui| {
-                    draw_qr_card(ui, &mut app.connect.qr_cache, &link, 144.0);
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Pairing QR")
-                            .font(theme::regular(11.5))
-                            .color(theme::text_faint()),
-                    );
-                });
-            }
-        });
-        ui.add_space(12.0);
-    });
-
-    ui.add_space(14.0);
-    let title = format!("Paired devices ({})", snap.paired_clients.len());
-    section_label(ui, &title, None);
-    settings_card(ui, |ui| {
-        if snap.paired_clients.is_empty() {
-            ui.add_space(12.0);
-            ui.label(
-                RichText::new("No paired Android devices yet. Pair once with the PIN above and your phone will reconnect automatically.")
-                    .font(theme::regular(13.0))
-                    .color(theme::text_dim()),
-            );
-            ui.add_space(12.0);
-            return;
-        }
-        let mut to_revoke: Option<String> = None;
-        for (i, client) in snap.paired_clients.iter().enumerate() {
-            if i > 0 {
-                divider(ui);
-            }
-            let live = snap.connected_clients.iter().find(|c| c.client_id == client.client_id);
-            let subtitle = match live {
-                Some(active) => format!("Connected · {}", active.remote_address),
-                None => "Paired · offline".to_owned(),
-            };
-            setting_row(ui, &client.client_name, Some(&subtitle), |ui| {
-                ui.horizontal(|ui| {
-                    let dot_color = if live.is_some() { GREEN } else { theme::text_faint() };
-                    let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 4.0, dot_color);
-                    ui.add_space(6.0);
-                    if pill(ui, "Unpair", None, false).clicked() {
-                        to_revoke = Some(client.client_id.clone());
-                    }
-                });
-            });
-        }
-        if let Some(id) = to_revoke {
-            match app.connect.host.revoke_client(&id) {
-                Ok(()) => app.toast("Unpaired device"),
-                Err(err) => app.toast(format!("Disconnected device, but failed to save unpair: {err}")),
-            }
-        }
+        ui.add_space(6.0);
     });
 }
 
@@ -1216,6 +1059,131 @@ fn render_add(app: &mut App, ui: &mut Ui) {
         ui.label(RichText::new(msg).font(theme::regular(12.5)).color(color));
     }
     let _ = has_code;
+
+    // The other pairing: BitChord Android's PIN and QR, in the same dress.
+    let snap = app.connect.host.snapshot();
+    section_label_devices(ui, "BitChord Android");
+    if !snap.enabled {
+        settings_card(ui, |ui| {
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("Remote control from the BitChord Android app is off. Turn on \"BitChord Android remote control\" in Options to pair one.")
+                    .font(theme::regular(13.0))
+                    .color(theme::text_dim()),
+            );
+            ui.add_space(10.0);
+        });
+        return;
+    }
+    settings_card(ui, |ui| {
+        ui.add_space(12.0);
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width((ui.available_width() - 168.0).max(240.0));
+                ui.label(
+                    RichText::new("Open BitChord Android → Settings → Connect (LAN Remote) or Player → Audio Output → BitChord PC, then enter this PIN.")
+                        .font(theme::regular(13.0))
+                        .color(theme::text_dim()),
+                );
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("PAIRING PIN (SAVED ACROSS RESTARTS)")
+                        .font(theme::semibold(11.0))
+                        .color(theme::text_faint()),
+                );
+                ui.add_space(2.0);
+                let spaced_pin = format_pin_display(&snap.pin);
+                ui.label(RichText::new(spaced_pin).font(theme::bold(28.0)).color(theme::text()));
+                ui.add_space(8.0);
+
+                ui.horizontal(|ui| {
+                    input_box(ui, &mut app.connect.pin_input, "4–6 digit PIN", 6, 120.0);
+                    let dirty = app.connect.pin_input.trim() != snap.pin;
+                    if pill(ui, "Save", None, dirty).clicked() {
+                        let raw = app.connect.pin_input.clone();
+                        match app.connect.host.set_custom_pin(&raw) {
+                            Ok(saved) => {
+                                app.connect.pin_input = saved;
+                                app.connect.pin_feedback = Some(("Saved custom PIN".to_owned(), true));
+                            }
+                            Err(msg) => {
+                                app.connect.pin_feedback = Some((msg, false));
+                            }
+                        }
+                    }
+                    if pill(ui, "Random", None, false).clicked() {
+                        match app.connect.host.regenerate_pin() {
+                            Ok(next) => {
+                                app.connect.pin_input = next;
+                                app.connect.pin_feedback = Some(("Generated new saved PIN".to_owned(), true));
+                            }
+                            Err(msg) => {
+                                app.connect.pin_feedback = Some((msg, false));
+                            }
+                        }
+                    }
+                });
+
+                if let Some((msg, ok)) = &app.connect.pin_feedback {
+                    ui.add_space(4.0);
+                    let color = if *ok { GREEN } else { RED };
+                    ui.label(RichText::new(msg).font(theme::regular(12.0)).color(color));
+                }
+
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Manual address (LAN / Tailscale):")
+                        .font(theme::regular(12.5))
+                        .color(theme::text_dim()),
+                );
+                ui.add_space(4.0);
+                if snap.addresses.is_empty() {
+                    ui.label(
+                        RichText::new(format!("No LAN IP detected (port {})", snap.port))
+                            .font(theme::regular(13.0))
+                            .color(theme::text_dim()),
+                    );
+                } else {
+                    for addr in &snap.addresses {
+                        let full = format!("{addr}:{}", snap.port);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&full).font(theme::semibold(13.5)).color(theme::text()));
+                            if pill(ui, "Copy", Some(icon::COPY), false).clicked() {
+                                ui.ctx().copy_text(full);
+                                app.toast("Copied address");
+                            }
+                        });
+                    }
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if let Some(link) = snap.pairing_link()
+                        && pill(ui, "Copy pairing link", Some(icon::LINK), true).clicked()
+                    {
+                        ui.ctx().copy_text(link);
+                        app.toast("Copied pairing link");
+                    }
+                    if pill(ui, "Refresh IPs", None, false).clicked() {
+                        app.connect.host.refresh_addresses();
+                    }
+                });
+            });
+
+            if let Some(link) = snap.pairing_link() {
+                ui.add_space(12.0);
+                ui.vertical_centered(|ui| {
+                    draw_qr_card(ui, &mut app.connect.qr_cache, &link, 144.0);
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Pairing QR")
+                            .font(theme::regular(11.5))
+                            .color(theme::text_faint()),
+                    );
+                });
+            }
+        });
+        ui.add_space(12.0);
+    });
 }
 
 fn render_detail(app: &mut App, ui: &mut Ui, dev_id: &str) {
@@ -1322,6 +1290,60 @@ fn render_detail(app: &mut App, ui: &mut Ui, dev_id: &str) {
     });
 }
 
+fn render_android_detail(app: &mut App, ui: &mut Ui, client_id: &str) {
+    let snap = app.connect.host.snapshot();
+    let Some(client) = snap.paired_clients.iter().find(|c| c.client_id == client_id).cloned() else {
+        app.connect.reset_sub();
+        return;
+    };
+    let live = snap.connected_clients.iter().find(|c| c.client_id == client_id);
+
+    // The head: the phone in a circle, its name, and whether it's around.
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 100.0), Sense::hover());
+    let painter = ui.painter();
+    let center = pos2(rect.center().x, rect.top() + 34.0);
+    painter.circle_filled(center, 28.0, theme::glass(0.08));
+    link_icon(ui, pos2(center.x, center.y), "phone", 24.0, theme::text());
+    let name_g = painter.layout_no_wrap(client.client_name.clone(), theme::bold(20.0), theme::text());
+    painter.galley(pos2(rect.center().x - name_g.size().x / 2.0, center.y + 34.0), name_g, theme::text());
+    let (status_line, status_color) = match live {
+        Some(active) => (format!("Connected · {}", active.remote_address), GREEN),
+        None => ("Paired · offline".to_owned(), theme::text_dim()),
+    };
+    painter.text(
+        pos2(rect.center().x, rect.top() + 88.0),
+        egui::Align2::CENTER_TOP,
+        status_line,
+        theme::regular(13.0),
+        status_color,
+    );
+    ui.add_space(6.0);
+
+    // The danger zone, the same as a phone's.
+    section_label_devices(ui, "Danger zone");
+    settings_card(ui, |ui| {
+        ui.add_space(6.0);
+        if app.connect.confirm_unlink.as_deref() == Some(client_id) {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Unlink {}?", client.client_name)).font(theme::semibold(13.5)).color(theme::text()));
+                if action_pill(ui, egui::Id::new("and-unlink-cancel"), "Cancel", false, false).clicked() {
+                    app.connect.confirm_unlink = None;
+                }
+                if action_pill(ui, egui::Id::new("and-unlink-yes"), "Unlink", true, false).clicked() {
+                    match app.connect.host.revoke_client(client_id) {
+                        Ok(()) => app.toast("Unpaired device"),
+                        Err(err) => app.toast(format!("Disconnected device, but failed to save unpair: {err}")),
+                    }
+                    app.connect.reset_sub();
+                }
+            });
+        } else if action_pill(ui, egui::Id::new("and-unlink-ask"), "Unlink device", true, false).clicked() {
+            app.connect.confirm_unlink = Some(client_id.to_owned());
+        }
+        ui.add_space(6.0);
+    });
+}
+
 // ------------------------------------------------------------------ drawing helpers
 
 /// Mochy's section heading: a small bold line above a card.
@@ -1351,6 +1373,36 @@ fn back_button(ui: &mut Ui, salt: &str, label: &str) -> bool {
     painter.galley(pos2(rect.left() + 30.0, rect.center().y - g.size().y / 2.0), g, theme::text());
     ui.add_space(14.0);
     resp.clicked()
+}
+
+/// One of the BitChord Android companion's clients in the shared device list:
+/// the same badge, name and status line as a phone's row, with the chevron
+/// opening its own page.
+fn android_client_row(ui: &mut Ui, id: egui::Id, client: &crate::connect::PairedClient, live: Option<&crate::connect::ConnectedClient>, open_detail: &mut bool) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hover = theme::anim_bool(ui.ctx(), id.with("h"), resp.hovered(), 0.12);
+    let painter = ui.painter();
+    painter.rect_filled(rect, 20.0, theme::glass(0.04 * hover));
+    let mid = rect.center().y;
+
+    light_badge(ui, pos2(rect.left() + 31.0, mid), "phone");
+
+    let name_g = painter.layout_no_wrap(client.client_name.clone(), theme::bold(14.0), theme::text());
+    painter.galley(pos2(rect.left() + 60.0, mid - name_g.size().y - 2.0), name_g, theme::text());
+    let status = match live {
+        Some(active) => format!("Connected · {}", active.remote_address),
+        None => "Paired · offline".to_owned(),
+    };
+    let dot_color = if live.is_some() { GREEN } else { theme::text_faint() };
+    let status_g = painter.layout_no_wrap(status, theme::regular(12.0), theme::text_dim());
+    painter.circle_filled(pos2(rect.left() + 64.0, mid + 13.0), 3.5, dot_color);
+    painter.galley(pos2(rect.left() + 74.0, mid + 3.0), status_g, theme::text_dim());
+
+    let chev = action_pill_circle_at(ui, id.with("det"), pos2(rect.right() - 26.0, mid));
+    if chev.clicked() || resp.clicked() {
+        *open_detail = true;
+    }
 }
 
 /// One paired device: its badge, name, status line, control pill and a chevron
