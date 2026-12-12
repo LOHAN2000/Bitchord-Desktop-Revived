@@ -7,7 +7,7 @@ pub mod follow;
 pub mod http;
 pub mod mdns;
 
-use crate::connect::{default_device_name, discover_local_ipv4s};
+use crate::connect::default_device_name;
 use crate::model::Track;
 use http::{Request, Response};
 use mdns::{Mdns, Peer, PAIR_SERVICE, PHONE_SERVICE};
@@ -75,6 +75,10 @@ pub enum LinkEvent {
     Settings(follow::FollowSettings),
     Paired { name: String },
     Toast { message: String },
+    /// A paired phone answers this computer but hasn't called it in a while: on
+    /// Windows that's the firewall turning its calls away, and the app checks
+    /// and repairs it when this arrives.
+    Unreachable,
     /// Anything about the link changed, so whatever shows it draws again.
     Changed,
 }
@@ -191,6 +195,8 @@ pub struct LiveDevice {
     pub mirror: Option<bool>,
     pub stream: Option<bool>,
     pub rev: Option<i64>,
+    pub user: Option<String>,
+    pub avatar: Option<String>,
 }
 
 impl LiveDevice {
@@ -271,6 +277,7 @@ pub struct LinkStateView {
     pub kind: String,
     pub port: u16,
     pub address: Option<String>,
+    pub gateway: Option<String>,
     pub devices: Vec<DeviceView>,
     pub nearby: Vec<Peer>,
     pub pairing: Option<PairingView>,
@@ -316,6 +323,16 @@ pub struct LinkHub {
     library: RwLock<Vec<Track>>,
     /// The liked list each device already took, so only what changed goes again.
     pushed: RwLock<HashMap<String, Vec<String>>>,
+    /// The device's revision at its last good sync, so a change there is worth a sync even without a library sum.
+    synced_rev: RwLock<HashMap<String, i64>>,
+    /// A device found by asking the hotspot's gateway directly, where mDNS often stays quiet.
+    gateway_peer: RwLock<Option<Peer>>,
+    /// When each paired device last called this computer, and whether "they can't reach us" was raised this run.
+    inbound: Mutex<HashMap<String, i64>>,
+    started_at: i64,
+    unreachable_said: std::sync::atomic::AtomicBool,
+    /// Who is signed in here, which the phone shows next to this computer's name.
+    user: RwLock<Option<String>>,
     /// A single shared http client for LAN calls (uses connect timeouts per request).
     client: reqwest::Client,
     events: (crossbeam_channel::Sender<LinkEvent>, crossbeam_channel::Receiver<LinkEvent>),
@@ -342,8 +359,77 @@ fn new_code() -> String {
 }
 
 /// This computer's address on the Wi-Fi, for a network that hides devices from each other.
+const VIRTUAL_IFACE_PREFIXES: &[&str] = &[
+    "utun", "tun", "tap", "ppp", "wg", "docker", "veth", "br-", "vmnet", "vboxnet", "bridge", "awdl", "llw", "anpi", "zt", "tailscale",
+    "virbr", "podman", "cni-", "flannel", "waydroid",
+];
+
+/// Real LAN IPv4 addresses on non-virtual interfaces, Tailscale's CGNAT left out
+/// when a private LAN address exists.
+pub fn lan_ipv4_addrs() -> Vec<std::net::Ipv4Addr> {
+    let Ok(ifaces) = if_addrs::get_if_addrs() else { return Vec::new() };
+    let mut ranked: Vec<(u8, std::net::Ipv4Addr)> = ifaces
+        .into_iter()
+        .filter(|i| !i.is_loopback() && !VIRTUAL_IFACE_PREFIXES.iter().any(|v| i.name.starts_with(v)))
+        .filter_map(|i| match i.ip() {
+            std::net::IpAddr::V4(v4) => mdns::rank_ipv4(v4),
+            _ => None,
+        })
+        .collect();
+    ranked.sort();
+    ranked.dedup();
+    if ranked.iter().any(|(r, _)| *r <= 1) {
+        ranked.retain(|(r, ip)| *r <= 2 && !mdns::is_cgnat_ipv4(*ip));
+    }
+    ranked.into_iter().map(|(_, ip)| ip).collect()
+}
+
+/// Linux's route table read for the default gateway: on a phone's hotspot that
+/// address is the phone itself.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_proc_net_route_gateway(route_table: &str) -> Option<std::net::Ipv4Addr> {
+    let mut best: Option<(u8, std::net::Ipv4Addr)> = None;
+    for line in route_table.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let (iface, dest, gw_hex, flags_hex) = (cols[0], cols[1], cols[2], cols[3]);
+        if dest != "00000000" || VIRTUAL_IFACE_PREFIXES.iter().any(|v| iface.starts_with(v)) {
+            continue;
+        }
+        let Ok(flags) = u32::from_str_radix(flags_hex, 16) else { continue };
+        // RTF_UP (0x1) | RTF_GATEWAY (0x2)
+        if flags & 0x3 != 0x3 {
+            continue;
+        }
+        let Ok(raw) = u32::from_str_radix(gw_hex, 16) else { continue };
+        if raw == 0 {
+            continue;
+        }
+        let ip = std::net::Ipv4Addr::from(raw.to_ne_bytes());
+        if let Some((rank, ip)) = mdns::rank_ipv4(ip) {
+            if rank <= 1 && best.is_none_or(|b| (rank, ip) < b) {
+                best = Some((rank, ip));
+            }
+        }
+    }
+    best.map(|(_, ip)| ip)
+}
+
+/// The Wi-Fi or hotspot router's address, which on a hotspot is the phone.
+pub fn gateway_address() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(table) = std::fs::read_to_string("/proc/net/route") {
+            return parse_proc_net_route_gateway(&table).map(|ip| ip.to_string());
+        }
+    }
+    None
+}
+
 pub fn local_address() -> Option<String> {
-    discover_local_ipv4s().into_iter().next()
+    lan_ipv4_addrs().into_iter().next().map(|ip| ip.to_string())
 }
 
 fn host_label(id: &str) -> String {
@@ -470,6 +556,12 @@ impl LinkHub {
             settings: RwLock::new(follow::FollowSettings::default()),
             library: RwLock::new(Vec::new()),
             pushed: RwLock::new(HashMap::new()),
+            synced_rev: RwLock::new(HashMap::new()),
+            gateway_peer: RwLock::new(None),
+            inbound: Mutex::new(HashMap::new()),
+            started_at: now_ms(),
+            unreachable_said: std::sync::atomic::AtomicBool::new(false),
+            user: RwLock::new(None),
             client,
             events: crossbeam_channel::unbounded(),
             app_version: OnceLock::new(),
@@ -500,6 +592,11 @@ impl LinkHub {
 
     fn changed(&self) {
         self.emit(LinkEvent::Changed);
+    }
+
+    /// A line for the app's log, as Mochy's link writes them.
+    fn note(&self, line: impl Into<String>) {
+        log::info!("[link] {}", line.into());
     }
 
     /// Brings the link up: the server, the Wi-Fi watch, the hello loop and the
@@ -576,6 +673,11 @@ impl LinkHub {
         match http::Server::start(LINK_PORT, handler).await {
             Ok(server) => {
                 let port = server.port;
+                if port != LINK_PORT {
+                    self.note(format!("port {LINK_PORT} was unavailable, link server on {port} instead"));
+                } else {
+                    self.note(format!("link server listening on 0.0.0.0:{port}, lan address {:?}", local_address()));
+                }
                 let mut slot = self.server.lock().unwrap();
                 // Another start may have won the port while this one was binding.
                 if let Some(there) = slot.as_ref() {
@@ -585,7 +687,7 @@ impl LinkHub {
                 port
             }
             Err(e) => {
-                log::warn!("[link] couldn't start the link server: {e}");
+                self.note(format!("couldn't start the link server: {e}"));
                 0
             }
         }
@@ -597,11 +699,13 @@ impl LinkHub {
         let port = self.port();
         if any && port > 0 {
             let name = self.name();
+            let addrs = lan_ipv4_addrs();
             self.mdns.advertise(
                 PHONE_SERVICE,
                 &format!("Bitchord {}", name),
                 &host_label(&self.me),
                 port,
+                &addrs,
                 &[(mdns::ATTR_ID, &self.me), (mdns::ATTR_NAME, &name), (mdns::ATTR_KIND, KIND)],
             );
         } else {
@@ -654,6 +758,12 @@ impl LinkHub {
             .into_iter()
             .filter(|p| p.id != self.me && !paired.contains(p.id.as_str()))
             .collect();
+        let mut nearby: Vec<Peer> = nearby;
+        if let Some(gw) = self.gateway_peer.read().unwrap().clone() {
+            if !gw.id.is_empty() && gw.id != self.me && !paired.contains(gw.id.as_str()) && !nearby.iter().any(|p| p.id == gw.id) {
+                nearby.push(gw);
+            }
+        }
         let pairing = self.pairing.lock().unwrap().as_ref().map(|p| (p.code.clone(), p.port));
         let name = self.name();
         let pairing_name = name.clone();
@@ -670,6 +780,7 @@ impl LinkHub {
             kind: KIND.into(),
             port: self.port(),
             address: local_address(),
+            gateway: gateway_address(),
             devices,
             nearby,
             pairing: pairing.map(|(code, port)| PairingView { code, name: pairing_name, address: local_address(), port }),
@@ -691,6 +802,12 @@ impl LinkHub {
     /// app whenever its own settings change.
     pub fn update_settings(&self, settings: follow::FollowSettings) {
         *self.settings.write().unwrap() = settings;
+    }
+
+    /// Who is signed in here (the phone shows it beside this computer's name); none
+    /// signed out, pushed whenever it changes.
+    pub fn update_user(&self, name: Option<String>) {
+        *self.user.write().unwrap() = name;
     }
 
     /// The liked library, pushed whenever it changes; phones that mirror take it
@@ -831,6 +948,7 @@ impl LinkHub {
             "id": self.me,
             "name": self.name(),
             "kind": KIND,
+            "user": self.user.read().unwrap().clone(),
             "protocol": PROTOCOL,
             "appVersion": self.app_version.get().copied().unwrap_or_default(),
             "rev": self.revision.load(Ordering::Relaxed),
@@ -1020,6 +1138,9 @@ impl LinkHub {
 
     fn seen(&self, id: &str) {
         let now = now_ms();
+        if let Ok(mut inbound) = self.inbound.lock() {
+            inbound.insert(id.to_string(), now);
+        }
         let write = {
             let mut store = self.store.write().unwrap();
             store.devices.iter_mut().find(|d| d.id == id).map(|d| {
@@ -1052,6 +1173,20 @@ impl LinkHub {
             mirror: hello.and_then(|h| h.get("mirror")).and_then(|v| v.as_bool()).or(previous.as_ref().and_then(|p| p.mirror)),
             stream: hello.and_then(|h| h.get("stream")).and_then(|v| v.as_bool()).or(previous.as_ref().and_then(|p| p.stream)),
             rev: hello.and_then(|h| h.get("rev")).and_then(|v| v.as_i64()).or(previous.as_ref().and_then(|p| p.rev)),
+            user: hello
+                .and_then(|h| h.get("user").or_else(|| h.get("userName")))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| previous.as_ref().and_then(|p| p.user.clone())),
+            avatar: hello
+                .and_then(|h| h.get("avatar"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| previous.and_then(|p| p.avatar)),
         };
         self.live.write().unwrap().insert(id.to_string(), live);
         let moved = {
@@ -1072,6 +1207,7 @@ impl LinkHub {
         if !was_around {
             // Every time the device comes back, its library and this one's catch up at the next heartbeat.
             self.returned.lock().unwrap().insert(id.to_string());
+            self.note(format!("{id} came around at {host}:{port}"));
             self.changed();
             self.on_arrival(id);
         }
@@ -1203,16 +1339,41 @@ impl LinkHub {
             if let Ok(server) = http::Server::start(PAIR_PORT, handler).await {
                 let port = server.port;
                 let name = self.name();
+                let addrs = lan_ipv4_addrs();
                 self.mdns.advertise(
                     PAIR_SERVICE,
                     &format!("Bitchord {}", name),
                     &format!("{}-pair", host_label(&self.me)),
                     port,
+                    &addrs,
                     &[(mdns::ATTR_ID, &self.me), (mdns::ATTR_NAME, &name), (mdns::ATTR_KIND, KIND)],
                 );
                 let mut slot = self.pairing.lock().unwrap();
                 if slot.is_none() {
                     *slot = Some(Pairing { code: new_code(), wrong: 0, port, _server: server });
+                    // On an Android hotspot mDNS often stays quiet on the AP side, so the
+                    // gateway is asked directly for a peer until pairing closes.
+                    let hub = self.clone();
+                    tokio::spawn(async move {
+                        while hub.pairing.lock().unwrap().is_some() {
+                            let found = match gateway_address() {
+                                Some(gw) => hub.peer_at(&format!("{gw}:{}", PAIR_PORT)).await.ok().filter(|p| !p.id.is_empty() && p.id != hub.me),
+                                None => None,
+                            };
+                            let changed = {
+                                let mut cur = hub.gateway_peer.write().unwrap();
+                                let diff = cur.as_ref().map(|p| (&p.id, &p.host, p.port)) != found.as_ref().map(|p| (&p.id, &p.host, p.port));
+                                if diff {
+                                    *cur = found;
+                                }
+                                diff
+                            };
+                            if changed {
+                                hub.changed();
+                            }
+                            tokio::time::sleep(Duration::from_millis(2200)).await;
+                        }
+                    });
                 }
             }
         }
@@ -1222,6 +1383,7 @@ impl LinkHub {
 
     pub fn close_pairing(&self) {
         let had = self.pairing.lock().unwrap().take().is_some();
+        *self.gateway_peer.write().unwrap() = None;
         self.mdns.withdraw(PAIR_SERVICE);
         if had {
             self.changed();
@@ -1304,15 +1466,7 @@ impl LinkHub {
             p.wrong = 0;
         }
         self.emit(LinkEvent::Paired { name });
-        let hub = self.clone();
-        let sync_id = id;
-        let runtime = self.runtime.get().cloned();
-        if let Some(runtime) = runtime {
-            runtime.spawn(async move {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                let _ = hub.sync(&sync_id).await;
-            });
-        }
+        self.spawn_initial_sync(id, true);
         Response::json(&json!({
             "tvId": self.me,
             "tvName": self.name(),
@@ -1362,7 +1516,13 @@ impl LinkHub {
 
     async fn pair_inner(self: &Arc<Self>, peer_id: Option<String>, address: Option<String>, code: String) -> Result<DeviceView, String> {
         let peer = match (peer_id, address) {
-            (Some(id), _) => self.mdns.find(PAIR_SERVICE, &id).ok_or("That device stopped pairing. Open its pairing screen again.")?,
+            (Some(id), _) => {
+                let gw_match = self.gateway_peer.read().unwrap().as_ref().filter(|p| p.id == id).cloned();
+                self.mdns
+                    .find(PAIR_SERVICE, &id)
+                    .or(gw_match)
+                    .ok_or("That device stopped pairing. Open its pairing screen again.")?
+            }
             (None, Some(address)) => self.peer_at(&address).await?,
             _ => return Err("Pick a device or type its address".into()),
         };
@@ -1438,9 +1598,30 @@ impl LinkHub {
         self.save_paired(device);
         self.mark_live(&id, &peer.host, port, None);
         let sync_id = id;
-        self.hello(&sync_id).await;
-        let _ = self.sync(&sync_id).await;
+        self.spawn_initial_sync(sync_id.clone(), false);
         self.state().devices.into_iter().find(|d| d.id == sync_id).ok_or_else(|| "Paired, but lost track of it".to_string())
+    }
+
+    /// The first sync after pairing: a phone that just paired may not have its
+    /// link server up the very moment the pair lands, so it's said hello to
+    /// again before syncing, and a failure is worth a toast.
+    fn spawn_initial_sync(self: &Arc<Self>, id: String, wait_for_server: bool) {
+        let Some(runtime) = self.runtime.get().cloned() else { return };
+        let hub = self.clone();
+        runtime.spawn(async move {
+            if wait_for_server {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                if hub.hello(&id).await.is_none() {
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    let _ = hub.hello(&id).await;
+                }
+            } else {
+                let _ = hub.hello(&id).await;
+            }
+            if let Err(e) = hub.sync(&id).await {
+                hub.emit(LinkEvent::Toast { message: e });
+            }
+        });
     }
 
     /// A device on a Wi-Fi that hides devices from each other is asked directly
@@ -1481,8 +1662,27 @@ impl LinkHub {
             let hub = self.clone();
             let hello_id = id;
             if let Some(hello) = hub.hello(&hello_id).await {
+                hub.check_reachable(&hello_id);
                 hub.maybe_sync(&hello_id, &hello).await;
             }
+        }
+    }
+
+    /// This computer reaches the device, but the device hasn't reached this computer
+    /// in a while: on Windows that's nearly always the firewall turning its calls
+    /// away, so the app is told once per run to check and repair it.
+    fn check_reachable(&self, id: &str) {
+        // A phone on screen says hello every twenty seconds, so three minutes of
+        // silence while it answers ours means it can't get through.
+        const UNREACHABLE_AFTER_MS: i64 = 180_000;
+        let now = now_ms();
+        if now - self.started_at < UNREACHABLE_AFTER_MS || self.unreachable_said.load(Ordering::Relaxed) {
+            return;
+        }
+        let last_in = self.inbound.lock().ok().and_then(|m| m.get(id).copied()).unwrap_or(self.started_at);
+        if now - last_in >= UNREACHABLE_AFTER_MS && !self.unreachable_said.swap(true, Ordering::Relaxed) {
+            self.note(format!("{id} answers this computer but hasn't called it in {}s", (now - last_in) / 1000));
+            self.emit(LinkEvent::Unreachable);
         }
     }
 
@@ -1491,13 +1691,19 @@ impl LinkHub {
     async fn hello(self: &Arc<Self>, id: &str) -> Option<Value> {
         let device = self.store.read().unwrap().devices.iter().find(|d| d.id == id).cloned()?;
         let my_port = self.port();
+        let port_hint = if device.port > 0 { device.port } else { LINK_PORT };
         let mut targets: Vec<(String, u16)> = Vec::new();
         if let Some(host) = &device.host {
-            targets.push((host.clone(), if device.port > 0 { device.port } else { LINK_PORT }));
+            targets.push((host.clone(), port_hint));
         }
         if let Some(found) = self.mdns.find(PHONE_SERVICE, id) {
             if !targets.iter().any(|(h, p)| *h == found.host && *p == found.port) {
                 targets.push((found.host, found.port));
+            }
+        }
+        if let Some(gw) = gateway_address() {
+            if !targets.iter().any(|(h, p)| *h == gw && *p == port_hint) {
+                targets.push((gw, port_hint));
             }
         }
         for (host, port) in targets {
@@ -1509,6 +1715,7 @@ impl LinkHub {
                         if let Ok(mut strikes) = self.strikes.lock() {
                             strikes.remove(id);
                         }
+                        self.note(format!("hello to {} at {host}:{port} answered 200", device.name));
                         let hello: Value = r.json().await.unwrap_or(Value::Null);
                         self.mark_live(id, &host, port, Some(&hello));
                         return Some(hello);
@@ -1587,8 +1794,13 @@ impl LinkHub {
             let mark = library.iter().map(|t| t.id.as_str()).collect::<Vec<_>>().join(",");
             self.pushed.read().unwrap().get(id).map(|p| p.join(",") != mark).unwrap_or(true)
         };
+        let rev_changed = {
+            let marks = self.synced_rev.read().unwrap();
+            let mark = marks.get(id).copied();
+            hello.get("rev").and_then(|v| v.as_i64()).map(|r| Some(r) != mark).unwrap_or(false)
+        };
         let came_back = self.returned.lock().unwrap().remove(id);
-        if came_back || device.last_sync_at == 0 || since > AUTO_SYNC_GAP_MS || (lib_changed && since > MIN_SYNC_GAP_MS) {
+        if came_back || device.last_sync_at == 0 || since > AUTO_SYNC_GAP_MS || ((lib_changed || rev_changed) && since > MIN_SYNC_GAP_MS) {
             let _ = self.sync(id).await;
         }
     }
@@ -1609,6 +1821,9 @@ impl LinkHub {
         }
         let result = self.sync_inner(id).await;
         self.syncing.lock().unwrap().remove(id);
+        if let Some(rev) = self.live_device(id).and_then(|l| l.rev) {
+            self.synced_rev.write().unwrap().insert(id.to_string(), rev);
+        }
         match &result {
             Ok(summary) => self.set_status(id, "synced", (!summary.is_empty()).then(|| summary.clone())),
             Err(e) => self.set_status(id, "failed", Some(e.clone())),
@@ -2066,6 +2281,28 @@ mod tests {
         assert_eq!(body["rows"]["artist"].as_array().unwrap().len(), 2);
         assert_eq!(body["rows"]["song_artist_map"].as_array().unwrap().len(), 4);
         assert!(body["rows"]["artist"][1]["id"].as_str().unwrap().starts_with("LA"));
+    }
+
+    #[test]
+    fn lan_ipv4_ranking_excludes_loopback_link_local_and_demotes_cgnat() {
+        use std::net::Ipv4Addr;
+        assert_eq!(mdns::rank_ipv4(Ipv4Addr::new(127, 0, 0, 1)), None);
+        assert_eq!(mdns::rank_ipv4(Ipv4Addr::new(169, 254, 10, 2)), None);
+        assert_eq!(mdns::rank_ipv4(Ipv4Addr::new(192, 168, 1, 20)).map(|(r, _)| r), Some(0));
+        assert_eq!(mdns::rank_ipv4(Ipv4Addr::new(10, 106, 52, 188)).map(|(r, _)| r), Some(1));
+        assert_eq!(mdns::rank_ipv4(Ipv4Addr::new(100, 74, 68, 119)).map(|(r, _)| r), Some(3));
+    }
+
+    #[test]
+    fn parses_linux_default_gateway_skipping_virtual_ifaces() {
+        use std::net::Ipv4Addr;
+        let route = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+tailscale0\t00000000\t01000064\t0003\t0\t0\t10\t00000000\t0\t0\t0
+wlo1\t00000000\t0F346A0A\t0003\t0\t0\t600\t00000000\t0\t0\t0
+wlo1\t00346A0A\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
+";
+        assert_eq!(parse_proc_net_route_gateway(route), Some(Ipv4Addr::new(10, 106, 52, 15)));
     }
 
     #[test]

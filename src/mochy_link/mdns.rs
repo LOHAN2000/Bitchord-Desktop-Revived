@@ -6,6 +6,36 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 
+// Tailscale's CGNAT range, which is a VPN and not a network devices pair over.
+pub(crate) fn is_cgnat_ipv4(a: Ipv4Addr) -> bool {
+    let octets = a.octets();
+    octets[0] == 100 && (octets[1] & 0b1100_0000) == 64
+}
+
+// Ranks a usable IPv4: the LAN first, other private nets next, then anything that
+// isn't a VPN, so real wi-fi beats Tailscale and friends.
+pub(crate) fn rank_ipv4(a: Ipv4Addr) -> Option<(u8, Ipv4Addr)> {
+    if a.is_loopback() || a.is_link_local() || a.is_unspecified() || a.is_multicast() {
+        return None;
+    }
+    let octets = a.octets();
+    let rank = if octets[0] == 192 && octets[1] == 168 {
+        0
+    } else if a.is_private() {
+        1
+    } else if !is_cgnat_ipv4(a) {
+        2
+    } else {
+        3
+    };
+    Some((rank, a))
+}
+
+// The best of the resolved addresses, LAN over VPN.
+pub fn pick_best_ipv4(addrs: impl IntoIterator<Item = Ipv4Addr>) -> Option<Ipv4Addr> {
+    addrs.into_iter().filter_map(rank_ipv4).min().map(|(_, a)| a)
+}
+
 // The names Mochy's phone registers with NSD, fully qualified the way mDNS writes them.
 pub const PHONE_SERVICE: &str = "_mochylink._tcp.local.";
 pub const PAIR_SERVICE: &str = "_mochytv._tcp.local.";
@@ -50,12 +80,7 @@ impl Mdns {
                 while let Ok(event) = receiver.recv() {
                     let changed = match event {
                         ServiceEvent::ServiceResolved(info) => {
-                            let host = info
-                                .get_addresses_v4()
-                                .into_iter()
-                                .filter(|a: &Ipv4Addr| !a.is_loopback() && !a.is_link_local())
-                                .min()
-                                .map(|a| a.to_string());
+                            let host = pick_best_ipv4(info.get_addresses_v4()).map(|a| a.to_string());
                             let id = info.get_property_val_str(ATTR_ID).map(str::to_string);
                             match (host, id) {
                                 (Some(host), Some(id)) => {
@@ -101,15 +126,18 @@ impl Mdns {
     }
 
     /// Puts this computer on the Wi-Fi under a service type until `withdraw` is called.
-    pub fn advertise(&self, service: &str, instance: &str, host_label: &str, port: u16, attrs: &[(&str, &str)]) {
+    /// Passing this computer's own LAN addresses keeps VPN and Tailscale interfaces
+    /// out of the advert.
+    pub fn advertise(&self, service: &str, instance: &str, host_label: &str, port: u16, addrs: &[Ipv4Addr], attrs: &[(&str, &str)]) {
         let Some(daemon) = &self.daemon else { return };
         self.withdraw(service);
         let props: HashMap<String, String> = attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         let host = format!("{}.local.", host_label);
         let instance: String = instance.chars().take(60).collect();
-        match ServiceInfo::new(service, &instance, &host, "", port, props) {
+        let ip_list: String = addrs.iter().map(Ipv4Addr::to_string).collect::<Vec<_>>().join(",");
+        match ServiceInfo::new(service, &instance, &host, ip_list.as_str(), port, props) {
             Ok(info) => {
-                let info = info.enable_addr_auto();
+                let info = if addrs.is_empty() { info.enable_addr_auto() } else { info };
                 let fullname = info.get_fullname().to_string();
                 if daemon.register(info).is_ok() {
                     self.adverts.lock().unwrap().insert(service.to_string(), fullname);

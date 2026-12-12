@@ -97,6 +97,8 @@ qrcode = { version = "0.14", default-features = false }
 # Mochy Link (mochy_link/): the phone app's pairing is an ECDH key agreement,
 # P-256, the same curve the Android app's LinkAuth uses.
 p256 = { version = "0.13", default-features = false, features = ["ecdh"] }
+# Mochy Link: this computer's own LAN addresses, read off its network interfaces.
+if-addrs = "0.13"
 mp4ameta = "0.13.0"
 md-5 = "0.10"
 unicode-normalization = "0.1.26"

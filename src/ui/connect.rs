@@ -67,6 +67,15 @@ impl ConnectUi {
         }
         let link = mochy_link::LinkHub::new(backend.data_dir());
         link.start(env!("CARGO_PKG_VERSION"), backend.wake_arc());
+        // Windows turns phones' calls away until this exe has an allow rule; the
+        // first launch asks once (one elevation prompt) and puts it right.
+        crate::firewall::init(backend.data_dir().to_owned());
+        std::thread::spawn(|| {
+            let outcome = crate::firewall::ensure(false);
+            if let Some(msg) = crate::firewall::message(outcome, false) {
+                FIREWALL_NOTE.get_or_init(|| msg.to_owned());
+            }
+        });
         Self {
             host,
             link,
@@ -117,6 +126,10 @@ impl ConnectUi {
         self.peer_codes.clear();
     }
 }
+
+/// The firewall thread's toast, handed to the UI thread: egui isn't there off the
+/// main thread.
+static FIREWALL_NOTE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Runs once per frame in `App::update`: the BitChord Android companion's
 /// commands and playback bridge, then the Mochy Link's — phone commands, the
@@ -190,6 +203,11 @@ fn tick_connect(app: &mut App, ctx: &egui::Context) {
 fn tick_link(app: &mut App) {
     // The steered phone comes first: what plays decides everything else this frame.
     app.steer_follow();
+    if let Some(msg) = FIREWALL_NOTE.get() {
+        app.toast(msg.to_owned());
+    }
+    // Who is signed in here, for the phone's say of this computer beside its name.
+    app.connect.link.update_user(app.account_name.clone());
     for event in app.connect.link.take_events() {
         match event {
             LinkEvent::Command(cmd) => apply_link_command(app, cmd),
@@ -213,6 +231,17 @@ fn tick_link(app: &mut App) {
             }
             LinkEvent::Paired { name } => app.connect.on_paired(name),
             LinkEvent::Toast { message } => app.toast(message),
+            LinkEvent::Unreachable => {
+                // A phone answers this computer but can't call it: check the
+                // firewall and put it right, off the UI thread (the check runs
+                // PowerShell on Windows).
+                std::thread::spawn(|| {
+                    let outcome = crate::firewall::ensure(true);
+                    if let Some(msg) = crate::firewall::message(outcome, true) {
+                        FIREWALL_NOTE.get_or_init(|| msg.to_owned());
+                    }
+                });
+            }
             LinkEvent::Changed => {}
         }
     }
@@ -220,19 +249,20 @@ fn tick_link(app: &mut App) {
     // What a steering phone reads: the song, where it is, what's lined up. While this
     // computer steers a phone of its own, it says nothing — a phone that is itself
     // steering something mustn't pass the songs on again.
-    let shown = if app.steered().is_some() { None } else { app.shown().cloned() };
+    let hold = app.mix_hold();
+    let shown = if app.steered().is_some() { None } else { hold.map(|h| h.track.clone()).or_else(|| app.shown().cloned()) };
     let mirror = PlayerMirror {
         song: shown.clone(),
         playing: app.steered().is_none() && app.playing(),
+        // An automix handoff keeps the outgoing song on screen after the audio position
+        // has switched to the incoming one, so the phone sees the same song the screen does.
         position: app
             .resume_at
-            .unwrap_or_else(|| app.audio.status.position_smooth())
+            .unwrap_or_else(|| if hold.is_some() { app.audio.status.outgoing_position() } else { app.audio.status.position_smooth() })
             .as_secs_f64(),
-        duration: app
-            .audio
-            .status
-            .duration()
-            .map(|d| d.as_secs_f64())
+        duration: hold
+            .map(|h| h.total as f64)
+            .or_else(|| app.audio.status.duration().map(|d| d.as_secs_f64()))
             .or_else(|| shown.as_ref().and_then(|t| t.duration).map(|s| s as f64))
             .unwrap_or(0.0),
         index: app.queue.index.unwrap_or(0),
@@ -730,7 +760,7 @@ fn render_main(app: &mut App, ui: &mut Ui) {
     let painter = ui.painter();
     painter.rect_filled(rect, 28.0, theme::glass(0.08));
     draw_hero_graphic(painter, pos2(rect.center().x - 75.0, rect.top() + 24.0));
-    let title = "connect ur fon here (veri unstabel)";
+    let title = "Connect your phone here (Experimental)";
     let g = painter.layout_no_wrap(title.to_owned(), theme::bold(16.5), theme::text());
     let pos = pos2(rect.center().x - g.size().x / 2.0, rect.bottom() - 30.0 - g.size().y / 2.0);
     painter.galley(pos, g, theme::text());
@@ -1151,6 +1181,13 @@ fn render_add(app: &mut App, ui: &mut Ui) {
     let toggled = text_link(ui, egui::Id::new("dev-toggle-addr"), if app.connect.show_address_form { "Hide manual address" } else { "Link by IP address instead" });
     if toggled {
         app.connect.show_address_form = !app.connect.show_address_form;
+        // A hotspot's gateway is the phone itself, and mDNS often stays quiet on
+        // the AP side, so the form opens with it ready to go.
+        if app.connect.show_address_form && app.connect.manual_addr.trim().is_empty() {
+            if let Some(gw) = state.gateway.clone() {
+                app.connect.manual_addr = format!("{gw}:{}", mochy_link::PAIR_PORT);
+            }
+        }
     }
     if app.connect.show_address_form {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
@@ -1221,7 +1258,7 @@ fn render_detail(app: &mut App, ui: &mut Ui, dev_id: &str) {
                 app.connect.link.remote_start_async(&dev.id);
             }
         }
-        if action_pill(ui, egui::Id::new("devd-sync"), "Sync library now", false, false).clicked() {
+        if action_pill(ui, egui::Id::new("devd-sync"), "Sync library", false, false).clicked() {
             app.connect.link.sync_now(&dev.id);
             app.toast(format!("Syncing library with {}...", dev.name));
         }

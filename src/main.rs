@@ -16,6 +16,7 @@ mod backend;
 mod bidi;
 mod cache;
 mod connect;
+mod firewall;
 mod deeplink;
 mod destination;
 mod discord;
