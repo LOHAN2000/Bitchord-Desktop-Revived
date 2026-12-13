@@ -28,6 +28,8 @@ const WINDOW_MS: i64 = 10 * 60_000;
 pub const LINK_GOOD_FOR_MS: i64 = 12 * 60 * 60_000;
 const LINK_FIELDS: [&str; 3] = ["d", "e", "s"];
 const SEEN_KEPT: usize = 2048;
+// The hard safety limit on remembered nonces: past it, calls are turned away
+// rather than an entry that still guards a valid timestamp being forgotten.
 // The DER head java puts in front of a P-256 point when it writes a public key out.
 const SPKI_P256_HEAD: [u8; 26] = [
     0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86,
@@ -120,7 +122,9 @@ impl Refusal {
 #[derive(Default)]
 pub struct Verifier {
     seen: HashSet<String>,
-    order: VecDeque<String>,
+    /// The nonces in the order they came, each with its timestamp: an entry
+    /// is only forgotten once no call carrying its time can pass the window.
+    order: VecDeque<(String, i64)>,
 }
 
 impl Verifier {
@@ -152,12 +156,26 @@ impl Verifier {
         if !self.seen.insert(seen.clone()) {
             return Err(Refusal::Replay);
         }
-        self.order.push_back(seen);
-        if self.order.len() > SEEN_KEPT {
-            if let Some(old) = self.order.pop_front() {
+        let now = now_ms();
+        // A nonce guards its request's whole accepted window, so entries leave
+        // only once no call carrying their time can pass the clock any more:
+        // forgetting one earlier would open the door to a copy of it.
+        while self.order.front().is_some_and(|(_, at)| now.saturating_sub(*at) > WINDOW_MS) {
+            if let Some((old, _)) = self.order.pop_front() {
                 self.seen.remove(&old);
+            } else {
+                break;
             }
         }
+        if self.order.len() >= SEEN_KEPT {
+            // A cache full of entries still inside their windows turns the new
+            // call away rather than evict one to make room — and the entry is
+            // taken back out, since this call didn't run and its nonce may
+            // still be its own first arrival once there is room.
+            self.seen.remove(&seen);
+            return Err(Refusal::Replay);
+        }
+        self.order.push_back((seen, time));
         Ok(id.to_string())
     }
 }
