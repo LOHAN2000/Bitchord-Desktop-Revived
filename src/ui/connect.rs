@@ -75,12 +75,16 @@ impl ConnectUi {
         // Windows turns phones' calls away until this exe has an allow rule; the
         // first launch asks once (one elevation prompt) and puts it right.
         crate::firewall::init(backend.data_dir().to_owned());
-        std::thread::spawn(|| {
+        let wake = backend.wake_arc();
+        std::thread::spawn(move || {
             let outcome = crate::firewall::ensure(false);
             if let Some(msg) = crate::firewall::message(outcome, false)
                 && let Ok(mut note) = FIREWALL_NOTE.lock()
             {
                 *note = Some(msg.to_owned());
+                // Nothing else may draw for a while yet, and the note says so
+                // now: the toast doesn't wait for the next thing that happens.
+                wake();
             }
         });
         Self {
@@ -149,7 +153,7 @@ static FIREWALL_NOTE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(N
 /// that follow onto a steered phone.
 pub fn tick(app: &mut App, ctx: &egui::Context) {
     tick_connect(app, ctx);
-    tick_link(app);
+    tick_link(app, ctx);
 }
 
 fn tick_connect(app: &mut App, ctx: &egui::Context) {
@@ -212,7 +216,7 @@ fn tick_connect(app: &mut App, ctx: &egui::Context) {
     }
 }
 
-fn tick_link(app: &mut App) {
+fn tick_link(app: &mut App, ctx: &egui::Context) {
     // The steered phone comes first: what plays decides everything else this frame.
     app.steer_follow();
     // One note per check, not one per frame: a repeated toast would put the
@@ -269,12 +273,17 @@ fn tick_link(app: &mut App) {
                 // A phone answers this computer but can't call it: check the
                 // firewall and put it right, off the UI thread (the check runs
                 // PowerShell on Windows).
-                std::thread::spawn(|| {
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
                     let outcome = crate::firewall::ensure(true);
                     if let Some(msg) = crate::firewall::message(outcome, true)
                         && let Ok(mut note) = FIREWALL_NOTE.lock()
                     {
                         *note = Some(msg.to_owned());
+                        // The frame that lands the note may be the last for a
+                        // while — a paused player draws nothing new — so the
+                        // toast doesn't wait for the next thing that happens.
+                        ctx.request_repaint();
                     }
                 });
             }
