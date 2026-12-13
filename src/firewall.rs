@@ -176,8 +176,14 @@ mod imp {
     pub(crate) fn ensure(problem_seen: bool) -> Outcome {
         let current = status();
         log::info!("[link] firewall {current:?}{}", if problem_seen { " (a phone couldn't reach this computer)" } else { "" });
-        if matches!(current, Status::Allowed | Status::Unknown) {
+        if current == Status::Allowed {
             return Outcome::AlreadyAllowed;
+        }
+        // A check that couldn't run is a problem, not all-clear: saying
+        // "already allowed" here would leave a phone that can't get through
+        // met with silence.
+        if current == Status::Unknown {
+            return Outcome::Failed;
         }
         let Some(exe) = exe() else { return Outcome::Failed };
         if !problem_seen && was_asked(&exe) {
