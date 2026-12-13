@@ -28,6 +28,10 @@ pub const KIND: &str = "desktop";
 pub const VOLUME_STEP: f32 = 0.1;
 const MAX_DEVICES: usize = 10;
 const MAX_WRONG_TRIES: u32 = 5;
+/// What `signed` says when the system wouldn't give the bytes for a call's
+/// nonce: the call never left, which a caller that records a delivery has to
+/// tell apart from a phone that turned one away.
+const SIGNING_FAILED: &str = "couldn't sign the call";
 // A device that hasn't said hello for this long is closed or gone.
 const LIVE_FOR_MS: i64 = 70_000;
 const HEARTBEAT: Duration = Duration::from_secs(20);
@@ -903,7 +907,7 @@ impl LinkHub {
         let method = if bytes.is_some() { "POST" } else { "GET" };
         let skew = self.skews.lock().ok().and_then(|s| s.get(id).copied()).unwrap_or(0);
         let header = auth::header(&self.me, key, method, &url, bytes.as_deref().unwrap_or_default(), skew)
-            .map_err(|_| "couldn't sign the call".to_string())?;
+            .map_err(|_| SIGNING_FAILED.to_string())?;
         let request = match bytes {
             Some(b) => client.post(url).header("Content-Type", "application/json; charset=utf-8").body(b),
             None => client.get(url),
@@ -2177,10 +2181,11 @@ impl LinkHub {
         let answer = self.remote_call("/now", None).await;
         // The steered view is swapped in a scope of its own, so no lock is held
         // over the awaits around it.
-        let (came_back, was_reachable) = {
+        let (answered, was_reachable) = {
             let mut slot = self.remote.write().unwrap();
             let Some(view) = slot.as_mut().filter(|v| v.id == target.id) else { return };
             let was_reachable = view.reachable;
+            let answered = answer.is_ok();
             match answer {
                 Ok(now) => {
                     view.reachable = true;
@@ -2205,14 +2210,17 @@ impl LinkHub {
                 }
                 Err(_) => view.reachable = false,
             }
-            (view.reachable && (!was_reachable || self.followed.try_lock().map(|f| f.is_none()).unwrap_or(false)), was_reachable)
+            (answered, was_reachable)
         };
         self.changed();
-        // The first answer, or the device back after being away, takes the whole set of settings again.
-        if came_back {
+        if answered {
             if !was_reachable {
+                // Back after being away: the whole set goes again.
                 *self.followed.lock().unwrap() = None;
             }
+            // Every answered poll takes the settings diff, so a setting changed
+            // on the desktop rides the next one to the phone instead of waiting
+            // for a reconnect — a phone that has everything sends nothing.
             self.follow_settings().await;
         }
     }
@@ -2230,10 +2238,15 @@ impl LinkHub {
         if send.is_empty() {
             return;
         }
-        // Noted even when it didn't go, or an older phone that can't take a set
-        // would be asked every second, and coming back sends it all again.
-        let _ = self.remote_call("/settings", Some(json!({ "values": send }))).await;
-        *self.followed.lock().unwrap() = Some((target, now));
+        match self.remote_call("/settings", Some(json!({ "values": send }))).await {
+            // A call that couldn't be signed never left: the settings stay owed,
+            // so a later poll that can sign takes them.
+            Err(e) if e == SIGNING_FAILED => {}
+            // Noted even when the phone turned the set away, or an older phone
+            // that can't take one would be asked every second, and coming back
+            // sends it all again.
+            _ => *self.followed.lock().unwrap() = Some((target, now)),
+        }
     }
 
     /// A queue picked here plays on the steered device instead, and a long one
