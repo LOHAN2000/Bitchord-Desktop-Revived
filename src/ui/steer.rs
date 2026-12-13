@@ -222,6 +222,19 @@ impl App {
         self.steer.as_ref().map(|s| &s.queue)
     }
 
+    /// The explicit filter changed with a phone on show: the queue set aside
+    /// with steering takes the new setting too, dropping the upcoming songs it
+    /// now hides, so what comes back at the end of steering neither plays them
+    /// nor lets its later pages refill them.
+    pub(super) fn steer_set_hide_explicit(&mut self, hide: bool, follows: bool) {
+        if let Some(steer) = self.steer.as_mut() {
+            steer.queue.hide_explicit = hide;
+            if !follows {
+                steer.queue.drop_explicit();
+            }
+        }
+    }
+
     /// The phone's position runs on from when it last said, while it plays.
     pub(super) fn steer_position(&self) -> f64 {
         match self.steered() {

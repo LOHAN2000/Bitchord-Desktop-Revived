@@ -1028,8 +1028,14 @@ impl App {
     /// loads from now on.
     pub(super) fn set_hide_explicit(&mut self) {
         self.queue.hide_explicit = self.hide_explicit;
+        // While a phone is the one on show, the queue set aside with steering is
+        // the one the filter has to reach as well: it comes back when steering
+        // ends and must not play the songs the setting now hides, nor keep a
+        // flag that lets its later pages refill them.
+        let follows = self.jam.follows();
+        self.steer_set_hide_explicit(self.hide_explicit, follows);
         self.clear_filtered_suggestions();
-        if !self.jam.follows() {
+        if !follows {
             self.queue.drop_explicit();
             // What was fetched ahead may have gone.
             self.prefetch_next();
