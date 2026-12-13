@@ -54,7 +54,7 @@ impl App {
             }
             Action::PlayFound(tracks) => {
                 if self.steered().is_some() {
-                    self.connect.link.remote_play_async(tracks, 0, 0.0, "play");
+                    self.play_remote(tracks, 0);
                     return;
                 }
                 self.queue_source = None;
@@ -62,7 +62,7 @@ impl App {
             }
             Action::Play(tracks, i) => {
                 if self.steered().is_some() {
-                    self.connect.link.remote_play_async(tracks, i, 0.0, "play");
+                    self.play_remote(tracks, i);
                     return;
                 }
                 // Play buttons and rows live on the page they play from.
@@ -99,7 +99,7 @@ impl App {
             // The player shows a phone: a picked song or a radio seed plays there,
             // and its own autoplay — a setting that follows — lines up behind it.
             Action::Open(Target::Song(t)) | Action::Radio(t) if self.steered().is_some() => {
-                self.connect.link.remote_play_async(vec![t], 0, 0.0, "play");
+                self.play_remote(vec![t], 0);
             }
             // A suggestion is independent of the page behind it.
             Action::Open(Target::Song(t)) if t.episode => {

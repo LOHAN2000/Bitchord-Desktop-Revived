@@ -143,7 +143,7 @@ impl App {
         // was asked for (shuffled or not) goes over as picked, and the phone's
         // own rules govern what it hides.
         if self.steered().is_some() {
-            self.connect.link.remote_play_async(tracks, 0, 0.0, "play");
+            self.play_remote(tracks, 0);
             return;
         }
         let fill = self.receiving(&id).then(|| QueueFill { id: id.clone(), load: o.load, shuffled, ran_out: false });

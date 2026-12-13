@@ -134,6 +134,15 @@ impl App {
         true
     }
 
+    /// A list picked here plays on the phone the player shows. A replacement
+    /// play: whatever was still about to play here is dropped, so a collection
+    /// that finishes loading later can't supersede the pick the phone already
+    /// took.
+    pub(super) fn play_remote(&mut self, tracks: Vec<Track>, index: usize) {
+        self.drop_pending_play();
+        self.connect.link.remote_play_async(tracks, index, 0.0, "play");
+    }
+
     /// The phone's position runs on from when it last said, while it plays.
     pub(super) fn steer_position(&self) -> f64 {
         match self.steered() {
