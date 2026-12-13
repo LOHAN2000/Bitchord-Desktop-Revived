@@ -455,19 +455,19 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     if reveal <= 0.001 {
         return;
     }
-    let vol = app.audio.volume();
+    let vol = super::shell::volume_now(app);
     let resp = ui
         .interact(track.expand2(vec2(5.0, 0.0)), egui::Id::unique("np-vol"), Sense::click_and_drag())
         .on_hover_cursor(egui::CursorIcon::ResizeVertical);
     let vh = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || resp.dragged(), 0.15);
     resp.widget_info(|| egui::WidgetInfo::slider(true, vol as f64, "Volume"));
     if let Some(p) = resp.interact_pointer_pos() && (resp.dragged() || resp.clicked()) {
-        app.audio.set_volume(((track.bottom() - p.y) / track.height()).clamp(0.0, 1.0));
+        super::shell::set_volume(app, ((track.bottom() - p.y) / track.height()).clamp(0.0, 1.0));
     }
     if resp.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll != 0.0 {
-            app.audio.set_volume((vol + scroll / 600.0).clamp(0.0, 1.0));
+            super::shell::set_volume(app, (vol + scroll / 600.0).clamp(0.0, 1.0));
         }
     }
     // The pill the bar sits in, glass over whatever cover the background carries.
@@ -476,7 +476,7 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     let tw = 3.0 + 1.5 * vh;
     let tr = Rect::from_center_size(track.center(), vec2(tw, track.height()));
     ui.painter().rect_filled(tr, tw / 2.0, theme::with_alpha(Color32::WHITE, 0.22 * reveal));
-    let now = app.audio.volume();
+    let now = super::shell::volume_now(app);
     let fill = Rect::from_min_size(pos2(tr.left(), tr.bottom() - tr.height() * now), vec2(tw, tr.height() * now));
     let (bar, knob) = if app.accent_controls { let a = app.accent_color(); (a, a) } else { (Color32::WHITE, Color32::WHITE) };
     ui.painter().rect_filled(fill, tw / 2.0, theme::with_alpha(bar, reveal));
@@ -529,7 +529,7 @@ fn volume_dial(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     if reveal <= 0.001 {
         return;
     }
-    let vol = app.audio.volume();
+    let vol = super::shell::volume_now(app);
     let resp = ui
         .interact(dial, egui::Id::unique("np-vol"), Sense::click_and_drag())
         .on_hover_cursor(egui::CursorIcon::ResizeVertical);
@@ -541,12 +541,12 @@ fn volume_dial(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
         && (resp.dragged() || resp.clicked())
     {
         let a = (p.y - at.y).atan2(p.x - at.x);
-        app.audio.set_volume(((std::f32::consts::FRAC_PI_2 - a) / std::f32::consts::PI).clamp(0.0, 1.0));
+        super::shell::set_volume(app, ((std::f32::consts::FRAC_PI_2 - a) / std::f32::consts::PI).clamp(0.0, 1.0));
     }
     if resp.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll != 0.0 {
-            app.audio.set_volume((vol + scroll / 600.0).clamp(0.0, 1.0));
+            super::shell::set_volume(app, (vol + scroll / 600.0).clamp(0.0, 1.0));
         }
     }
     // The disc: darker than the old pill, so the gauge reads over whatever the
@@ -597,7 +597,7 @@ fn volume_dial(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     if mresp.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll != 0.0 {
-            app.audio.set_volume((vol + scroll / 600.0).clamp(0.0, 1.0));
+            super::shell::set_volume(app, (vol + scroll / 600.0).clamp(0.0, 1.0));
         }
     }
     if mresp.clicked() {

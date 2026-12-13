@@ -1419,7 +1419,8 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
 
     // Right: favourite, lyrics, up next, output, speed, volume. Hovering the volume
     // slides a slider over the others, as in the reference.
-    let vol = app.audio.volume();
+    // A steered phone that says its volume is the one the bar shows and turns.
+    let vol = volume_now(app);
     let rslot = |i: usize| right_l + 21.0 + i as f32 * 33.0;
     // With the speed button on, it slots in beside the output button and the volume
     // moves a slot along, as in the reference's own order.
@@ -1530,7 +1531,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     if r.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll != 0.0 {
-            app.audio.set_volume((vol + scroll / 600.0).clamp(0.0, 1.0));
+            set_volume(app, (vol + scroll / 600.0).clamp(0.0, 1.0));
         }
     }
     if r.clicked() {
@@ -1653,17 +1654,17 @@ pub fn unmute_id() -> egui::Id {
 
 /// Mute and back, from the player bar, the mini strip or the keyboard. What the volume
 /// was before the mute is remembered, so unmuting returns to it rather than to a guess.
+/// The steered phone mutes with the rest: its volume is what the trip reads and turns.
 pub fn toggle_mute(app: &mut App, ctx: &egui::Context) {
-    let vol = app.audio.volume();
+    let vol = volume_now(app);
     if vol > 0.0 {
         ctx.data_mut(|d| d.insert_temp(unmute_id(), vol));
-        app.audio.set_volume(0.0);
+        set_volume(app, 0.0);
     } else {
-        app.audio.set_volume(ctx.data(|d| d.get_temp::<f32>(unmute_id())).unwrap_or(0.6));
+        set_volume(app, ctx.data(|d| d.get_temp::<f32>(unmute_id())).unwrap_or(0.6));
     }
 }
 
-/// The volume track: click or drag to set, scroll over it to nudge.
 /// What volume normalization does to the song playing, for its setting. None while it's off.
 pub(super) fn normalization_note(app: &App) -> Option<String> {
     if app.normalize == crate::audio::Normalize::Off {
@@ -1676,19 +1677,27 @@ pub(super) fn normalization_note(app: &App) -> Option<String> {
     })
 }
 
+/// The volume the controls show and turn: a steered phone that says its volume,
+/// this computer's own speaker otherwise.
+pub(super) fn volume_now(app: &App) -> f32 {
+    app.steered().and_then(|r| r.volume).unwrap_or_else(|| app.audio.volume())
+}
+
+/// One volume change, aimed where it belongs: the steered phone that reports a
+/// volume, or this computer's own speaker.
+pub(super) fn set_volume(app: &mut App, level: f32) {
+    if app.steered().and_then(|r| r.volume).is_some() {
+        app.connect.link.remote_command(serde_json::json!({ "action": "volume", "value": level }));
+    } else {
+        app.audio.set_volume(level);
+    }
+}
+
 /// The volume track: click or drag to set, scroll over it to nudge. Pointed at, the
 /// volume shows above the knob.
 pub(super) fn volume_slider(app: &mut App, ui: &mut Ui, slider: Rect, salt: &str) {
     // A phone too old to say its volume can't be turned from here, so the bar moves this computer's.
-    let steered = app.steered().and_then(|r| r.volume);
-    let vol = steered.unwrap_or_else(|| app.audio.volume());
-    let mut set = |app: &mut App, level: f32| {
-        if steered.is_some() {
-            app.connect.link.remote_command(serde_json::json!({ "action": "volume", "value": level }));
-        } else {
-            app.audio.set_volume(level);
-        }
-    };
+    let vol = volume_now(app);
     let vresp = ui.interact(slider, ui.scope_id().with(salt), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::PointingHand);
     vresp.widget_info(|| egui::WidgetInfo::slider(true, vol as f64, "Volume"));
     let vh = theme::anim_bool(ui.ctx(), ui.scope_id().with((salt, "h")), vresp.hovered() || vresp.dragged(), 0.15);
@@ -1706,18 +1715,18 @@ pub(super) fn volume_slider(app: &mut App, ui: &mut Ui, slider: Rect, salt: &str
     if let Some(p) = vresp.interact_pointer_pos()
         && (vresp.dragged() || vresp.clicked())
     {
-        set(app, ((p.x - track_r.left()) / track_r.width()).clamp(0.0, 1.0));
+        set_volume(app, ((p.x - track_r.left()) / track_r.width()).clamp(0.0, 1.0));
     }
     if vresp.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll != 0.0 {
-            set(app, (vol + scroll / 600.0).clamp(0.0, 1.0));
+            set_volume(app, (vol + scroll / 600.0).clamp(0.0, 1.0));
         }
     }
     if vh > 0.0 {
         // Where the volume is now, after this frame's drag or scroll. Above everything,
         // so the player bar's popup slider doesn't cut it off.
-        let now = steered.or_else(|| Some(app.audio.volume())).unwrap_or(0.0);
+        let now = volume_now(app);
         let at = pos2(track_r.left() + track_r.width() * now, track_r.top() - 12.0);
         let layer = egui::LayerId::new(egui::Order::Tooltip, ui.scope_id().with((salt, "pct")));
         ui.ctx().layer_painter(layer).text(at, Align2::CENTER_BOTTOM, format!("{}%", (now * 100.0).round()), theme::semibold(12.0), theme::with_alpha(theme::text(), vh));
