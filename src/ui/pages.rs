@@ -4306,9 +4306,16 @@ pub(super) fn play_on_menu(app: &mut App, btn: &egui::Response, width: f32) {
                             app.toast(format!("{} isn't around. Open Mochy there and try again.", d.name));
                             continue;
                         }
-                        // What plays here moves over from the same spot in the same song.
+                        // What plays here moves over from the same spot in the same
+                        // song; while a phone is the one playing, that spot is where
+                        // it has got to, not where this computer's speaker last was.
+                        let position = if app.steered().is_some() {
+                            app.steer_position()
+                        } else {
+                            app.resume_at.unwrap_or_else(|| app.audio.status.position_smooth()).as_secs_f64()
+                        };
                         let songs = app.current().map(|_| app.queue.tracks.clone()).unwrap_or_default();
-                        app.connect.link.hand_over(&d.id, songs, app.queue.index.unwrap_or(0), app.resume_at.unwrap_or_else(|| app.audio.status.position_smooth()).as_secs_f64());
+                        app.connect.link.hand_over(&d.id, songs, app.queue.index.unwrap_or(0), position);
                         app.toast(format!("Playing on {}.", d.name));
                         ui.close();
                     }
