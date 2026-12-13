@@ -138,7 +138,17 @@ impl Mdns {
         self.withdraw(service);
         let props: HashMap<String, String> = attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         let host = format!("{}.local.", host_label);
-        let instance: String = instance.chars().take(60).collect();
+        // A DNS label holds at most 63 bytes, so the name is capped by UTF-8
+        // length, not characters: 19 or more CJK characters would otherwise
+        // make a label the encoder can't write, and this computer would be
+        // silently undiscoverable.
+        let instance: String = instance
+            .chars()
+            .scan(0, |len, ch| {
+                *len += ch.len_utf8();
+                (*len <= 63).then_some(ch)
+            })
+            .collect();
         let ip_list: String = addrs.iter().map(Ipv4Addr::to_string).collect::<Vec<_>>().join(",");
         match ServiceInfo::new(service, &instance, &host, ip_list.as_str(), port, props) {
             Ok(info) => {
