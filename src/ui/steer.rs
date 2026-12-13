@@ -45,6 +45,9 @@ impl App {
         if self.playing() {
             self.audio.send(crate::audio::AudioCmd::Pause);
         }
+        // A handoff half-done keeps the outgoing song on the player; the phone's
+        // song shows from here on, so the hold can't outlive the queue it held.
+        self.mix_from = None;
         self.steer = Some(Steer {
             queue: std::mem::take(&mut self.queue.tracks),
             index: self.queue.index,
