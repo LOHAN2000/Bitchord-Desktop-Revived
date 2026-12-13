@@ -299,10 +299,10 @@ async fn write_response(socket: &mut TcpStream, response: Response, is_head: boo
         head.push_str("\r\n");
     }
     head.push_str("\r\n");
-    write_within(&mut out, head.as_bytes()).await;
+    write_within(&mut out, head.as_bytes()).await?;
     if !is_head {
         match response.body {
-            Body::Bytes(bytes) => write_within(&mut out, &bytes).await,
+            Body::Bytes(bytes) => write_within(&mut out, &bytes).await?,
             Body::File { path, start, len } => {
                 let mut file = tokio::fs::File::open(&path).await?;
                 file.seek(std::io::SeekFrom::Start(start)).await?;
@@ -314,24 +314,34 @@ async fn write_response(socket: &mut TcpStream, response: Response, is_head: boo
                     if n == 0 {
                         break;
                     }
-                    // A player that seeks drops the old connection halfway through a song,
-                    // nothing to report there.
-                    write_within(&mut out, &buffer[..n]).await;
+                    // A player that went away gets no more of the file: the
+                    // first failed write ends the response, so the socket and
+                    // the open file go now rather than after the rest is read.
+                    write_within(&mut out, &buffer[..n]).await?;
                     left -= n as u64;
                 }
             }
         }
     }
-    let _ = tokio::time::timeout(WRITE_IDLE, out.flush()).await;
+    // The buffer's last of it still has to leave — a small response can sit
+    // entirely in it, so the flush is as much the response as the writes, and
+    // either way it can fail says so rather than reporting a send that never
+    // finished.
+    tokio::time::timeout(WRITE_IDLE, out.flush())
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "the flush sat out its write deadline"))??;
     Ok(())
 }
 
 /// One write with its own idle deadline: a connection that has stopped
 /// reading is given up on — the song's open file and its socket go when the
-/// caller returns — instead of sitting on them forever. The write is left
-/// where the deadline caught it, a stalled far end's problem.
-async fn write_within(out: &mut BufWriter<&mut TcpStream>, bytes: &[u8]) {
-    let _ = tokio::time::timeout(WRITE_IDLE, out.write_all(bytes)).await;
+/// caller returns — instead of sitting on them forever. Both ways a write can
+/// fail to finish, an error and the deadline, are reported so the caller
+/// stops feeding a far end that isn't reading.
+async fn write_within(out: &mut BufWriter<&mut TcpStream>, bytes: &[u8]) -> std::io::Result<()> {
+    tokio::time::timeout(WRITE_IDLE, out.write_all(bytes))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "the write sat out its deadline"))?
 }
 
 /// Compared in constant time, so the length of a near miss gives nothing away.
