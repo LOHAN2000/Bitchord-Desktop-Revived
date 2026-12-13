@@ -240,7 +240,11 @@ fn tick_link(app: &mut App) {
                 // A controller's settings win here, exactly the ones that follow.
                 // Each also goes to whoever does its work — the skip-silence and
                 // quality setters, the explicit filter's — or the saved value
-                // says one thing and what plays here keeps doing another.
+                // says one thing and what plays here keeps doing another. The
+                // explicit filter is the only one with side work attached, and a
+                // set that leaves it as it was doesn't redo that work: the redo
+                // empties the open suggestion list, which an unrelated phone
+                // setting must not.
                 app.normalize = if settings.normalize { crate::audio::Normalize::Normal } else { crate::audio::Normalize::Off };
                 app.audio.set_normalize(app.normalize);
                 app.skip_silence = settings.skip_silence;
@@ -248,8 +252,11 @@ fn tick_link(app: &mut App) {
                 app.autoplay = settings.autoplay;
                 app.high_quality = settings.high_quality;
                 app.backend.set_high_quality(settings.high_quality);
+                let explicit_changed = app.hide_explicit != settings.hide_explicit;
                 app.hide_explicit = settings.hide_explicit;
-                app.set_hide_explicit();
+                if explicit_changed {
+                    app.set_hide_explicit();
+                }
                 // The hub's settings are what this frame's own push measures
                 // from now, or a patch here would echo the phone's own set back
                 // to it.
