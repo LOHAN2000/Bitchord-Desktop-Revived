@@ -1216,6 +1216,27 @@ impl App {
             None => {}
         }
     }
+
+    /// Cycle repeat off, all, then the one song. A steered phone takes the next
+    /// mode itself — its own say is what the button shows, so writing the
+    /// mirrored queue would only be undone by the next frame's answer.
+    pub(super) fn repeat_toggle(&mut self) {
+        if let Some(remote) = self.steered() {
+            // The phone's cycle, the mirror of the button's: 0 off, 2 all, 1 the one song.
+            let next = match remote.repeat {
+                0 => 2,
+                2 => 1,
+                _ => 0,
+            };
+            self.connect.link.remote_command(serde_json::json!({ "action": "repeat", "value": next }));
+            return;
+        }
+        self.queue.repeat = match self.queue.repeat {
+            Repeat::Off => Repeat::All,
+            Repeat::All => Repeat::One,
+            Repeat::One => Repeat::Off,
+        };
+    }
 }
 
 /// A position moved by `ms` milliseconds, which can be negative.

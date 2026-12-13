@@ -1259,11 +1259,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         let h = theme::anim_bool(&ctx, r.id.with("h"), r.hovered(), 0.12);
         glyphs::draw(ui, r.rect.center(), 28.0, glyph, if on { accent } else { ink(h) });
         if r.clicked() {
-            app.queue.repeat = match app.queue.repeat {
-                Repeat::Off => Repeat::All,
-                Repeat::All => Repeat::One,
-                Repeat::One => Repeat::Off,
-            };
+            app.repeat_toggle();
         }
     }
 
