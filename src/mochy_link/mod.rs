@@ -1758,10 +1758,13 @@ impl LinkHub {
         self.mark_live(&id, &peer.host, port, None);
         let sync_id = id;
         self.spawn_initial_sync(sync_id.clone(), false);
-        // The pairing holds for this run whatever the disk does, but one that
-        // couldn't be written out is lost with the app, which must be said.
+        // The pairing holds for this run whatever the disk does, and the Add
+        // page closes on it the same as an inbound one does — but a pairing
+        // that couldn't be written out is lost with the app, which must be
+        // said. A pairing that never installed keeps the page open to retry.
         if let Err(e) = saved {
-            return Err(format!("Paired with {}, but this computer couldn't save it: {e}", peer.name));
+            log::warn!("[link] couldn't write {}: {e}", self.path.display());
+            self.emit(LinkEvent::Toast { message: format!("Paired with {}, but this computer couldn't save it — the pairing won't outlast this run.", peer.name) });
         }
         self.state().devices.into_iter().find(|d| d.id == sync_id).ok_or_else(|| "Paired, but lost track of it".to_string())
     }
