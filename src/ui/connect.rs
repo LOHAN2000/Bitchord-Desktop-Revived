@@ -334,6 +334,12 @@ fn apply_link_command(app: &mut App, cmd: LinkCommand) {
             if app.jam.locked() || songs.is_empty() {
                 return;
             }
+            // The wire's place in the song is checked before anything changes: a
+            // finite but absurd one can't panic half-way through, after the queue
+            // was already adopted and left changed with playback not started.
+            let Ok(start) = Duration::try_from_secs_f64(position.max(0.0)) else {
+                return;
+            };
             let mut safe_index = index.min(songs.len().saturating_sub(1));
             // The phone's selection is new here, so the explicit filter takes it the
             // way the Android companion's LoadQueue does — the row it picked isn't
@@ -349,7 +355,7 @@ fn apply_link_command(app: &mut App, cmd: LinkCommand) {
             }
             app.drop_pending_play();
             app.queue.adopt(songs, safe_index, None);
-            app.play_current_at(Duration::from_secs_f64(position.max(0.0)), true);
+            app.play_current_at(start, true);
             app.toast(format!("Playing from {from}."));
         }
         LinkCommand::Next { songs, from } => {
@@ -400,8 +406,12 @@ fn control(app: &mut App, action: &str, position: Option<f64>, value: Option<ser
         "next" => app.next(),
         "previous" => app.prev(),
         "seek" => {
-            if let Some(at) = position.filter(|p| *p >= 0.0) {
-                app.seek_to(Duration::from_secs_f64(at));
+            // Same bound as /play: a position that can't be a place in any song
+            // is ignored, not converted into a panic.
+            if let Some(at) = position.filter(|p| *p >= 0.0)
+                && let Ok(at) = Duration::try_from_secs_f64(at)
+            {
+                app.seek_to(at);
             }
         }
         // A phone that says which way it wants the heart only flips it when it isn't that way yet.
