@@ -490,15 +490,27 @@ impl App {
     }
 
     pub(super) fn session_json(&self) -> Option<String> {
-        let (queue, index) = self.queue.saved()?;
+        // While a phone is steered the queue on show is its mirror: the session
+        // saves the desktop's own queue, the one that comes back when steering
+        // ends, so a restart picks the desktop up and not the phone's songs.
+        let (queue, index, unshuffled) = match self.steer_saved_queue() {
+            Some(saved) => {
+                let (queue, index) = saved.saved()?;
+                (queue.to_vec(), index, saved.saved_order())
+            }
+            None => {
+                let (queue, index) = self.queue.saved()?;
+                (queue.to_vec(), index, self.queue.saved_order())
+            }
+        };
         serde_json::to_string(&Session {
-            queue: queue.to_vec(),
+            queue,
             index,
             position_ms: self.resume_at.unwrap_or_else(|| self.audio.status.position()).as_millis() as u64,
             duration_ms: self.audio.status.duration_ms.load(Ordering::Relaxed),
             listened_at: if self.playing() { crate::unix_secs() } else { self.listened_at },
             playing_as: self.playing_as().cloned(),
-            unshuffled: self.queue.saved_order(),
+            unshuffled,
         })
         .ok()
     }

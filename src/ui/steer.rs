@@ -170,6 +170,13 @@ impl App {
         self.connect.link.remote_play_async(tracks, index, 0.0, "play");
     }
 
+    /// The desktop queue set aside while the player shows the phone's, for the
+    /// session save: a restart has to bring this computer's own queue back,
+    /// not the mirror of the phone's.
+    pub(super) fn steer_saved_queue(&self) -> Option<&Queue> {
+        self.steer.as_ref().map(|s| &s.queue)
+    }
+
     /// The phone's position runs on from when it last said, while it plays.
     pub(super) fn steer_position(&self) -> f64 {
         match self.steered() {
