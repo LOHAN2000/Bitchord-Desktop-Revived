@@ -884,11 +884,14 @@ fn render_main(app: &mut App, ui: &mut Ui) {
                 match app.connect.host.set_device_name(&name) {
                     // The host's own saved name is what both integrations then
                     // go by, so an emptied box takes its default on both ends
-                    // rather than this computer answering to nothing.
+                    // rather than this computer answering to nothing. A name
+                    // the link couldn't write out says so instead of a yes —
+                    // it only holds until this run does.
                     Ok(saved) => {
                         app.connect.device_name_draft = saved.clone();
-                        app.connect.link.update_self(Some(saved), None);
-                        app.toast("Updated device name.");
+                        if app.connect.link.update_self(Some(saved), None) {
+                            app.toast("Updated device name.");
+                        }
                     }
                     Err(err) => app.toast(format!("Failed to save PC name: {err}")),
                 }
@@ -931,6 +934,8 @@ fn render_main(app: &mut App, ui: &mut Ui) {
         let mut share = app.connect.link.share_local_files();
         toggle_row(ui, egui::Id::new("dev-share-local"), Some("music"), "Share local files", &mut share);
         if share != app.connect.link.share_local_files() {
+            // The hub says its own failure out loud; the switch shows what the
+            // store holds now, which is the share as it is for this run.
             app.connect.link.update_self(None, Some(share));
         }
         ui.add_space(6.0);

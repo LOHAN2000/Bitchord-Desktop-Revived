@@ -659,9 +659,35 @@ impl LinkHub {
         self.window_open.store(true, Ordering::Relaxed);
     }
 
-    fn save(&self) {
-        let json = serde_json::to_string_pretty(&*self.store.read().unwrap()).unwrap_or_default();
-        let _ = std::fs::write(&self.path, json);
+    fn save(&self) -> std::io::Result<()> {
+        let json = serde_json::to_string_pretty(&*self.store.read().unwrap()).map_err(std::io::Error::other)?;
+        // By way of a file beside the store: an interrupted write leaves the
+        // last good one standing instead of half a file that loads as defaults.
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, &self.path)
+    }
+
+    /// The store written out where nothing rides on hearing about a failure;
+    /// it only says so in the log, since nothing here can be done.
+    fn save_quietly(&self) {
+        if let Err(e) = self.save() {
+            log::warn!("[link] couldn't write {}: {e}", self.path.display());
+        }
+    }
+
+    /// The store written out where the change is confirmed to the user: a
+    /// failure is said on the screen as well, since what only lives in memory
+    /// is lost with the run. False when it didn't go.
+    fn saved_or_say(&self) -> bool {
+        match self.save() {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("[link] couldn't write {}: {e}", self.path.display());
+                self.emit(LinkEvent::Toast { message: "This computer couldn't save the link's settings — the change won't outlast this run.".into() });
+                false
+            }
+        }
     }
 
     fn port(&self) -> u16 {
@@ -1167,7 +1193,7 @@ impl LinkHub {
             }) == Some(true)
         };
         if write {
-            self.save();
+            self.save_quietly();
         }
     }
 
@@ -1216,7 +1242,7 @@ impl LinkHub {
             }) == Some(true)
         };
         if moved {
-            self.save();
+            self.save_quietly();
         }
         if !was_around {
             // Every time the device comes back, its library and this one's catch up at the next heartbeat.
@@ -1275,7 +1301,7 @@ impl LinkHub {
             }
             !d.remote_control
         };
-        self.save();
+        self.saved_or_say();
         if steering_lost && self.remote.read().unwrap().as_ref().is_some_and(|r| r.id == id) {
             self.remote_stop();
         }
@@ -1284,7 +1310,9 @@ impl LinkHub {
     }
 
     /// This computer's own name and whether it shares its song files, from the devices page.
-    pub fn update_self(&self, name: Option<String>, share_local_files: Option<bool>) {
+    /// Returns false when the store couldn't be written out, so the page can say the
+    /// change only lives until the app closes.
+    pub fn update_self(&self, name: Option<String>, share_local_files: Option<bool>) -> bool {
         {
             let mut store = self.store.write().unwrap();
             if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
@@ -1294,9 +1322,10 @@ impl LinkHub {
                 store.share_local_files = share;
             }
         }
-        self.save();
+        let saved = self.saved_or_say();
         self.refresh_advert();
         self.changed();
+        saved
     }
 
     /// A phone hears about it straight away, and this side forgets the device either way.
@@ -1324,7 +1353,7 @@ impl LinkHub {
             store.devices.retain(|d| d.id != id);
             store.files.remove(id);
         }
-        self.save();
+        self.save_quietly();
         if self.remote.read().unwrap().as_ref().is_some_and(|r| r.id == id) {
             self.remote_stop();
         }
@@ -1474,7 +1503,7 @@ impl LinkHub {
         let port = body.get("port").and_then(|v| v.as_u64()).map(|p| p as u16).filter(|p| *p > 0).unwrap_or(LINK_PORT);
         let kind = body.get("kind").and_then(|v| v.as_str()).filter(|k| !k.is_empty()).unwrap_or("phone").to_string();
         let name = body.get("phoneName").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or("Phone").to_string();
-        self.save_paired(PairedDevice {
+        let saved = self.save_paired(PairedDevice {
             id: id.clone(),
             name: name.clone(),
             key,
@@ -1497,6 +1526,12 @@ impl LinkHub {
             p.code = new_code();
             p.wrong = 0;
         }
+        // Paired either way for this run, but a pairing that couldn't be written
+        // out is lost with the app, which is worth saying rather than silence.
+        if let Err(e) = saved {
+            log::warn!("[link] couldn't write {}: {e}", self.path.display());
+            self.emit(LinkEvent::Toast { message: format!("Paired with {name}, but this computer couldn't save it — the pairing won't outlast this run.") });
+        }
         self.emit(LinkEvent::Paired { name });
         self.spawn_initial_sync(id, true);
         Response::json(&json!({
@@ -1509,7 +1544,7 @@ impl LinkHub {
     }
 
     /// Pairing again keeps the switches set for it before.
-    fn save_paired(&self, fresh: PairedDevice) {
+    fn save_paired(&self, fresh: PairedDevice) -> std::io::Result<()> {
         {
             let mut store = self.store.write().unwrap();
             let merged = match store.devices.iter().find(|d| d.id == fresh.id) {
@@ -1528,9 +1563,10 @@ impl LinkHub {
             store.devices.retain(|d| d.id != merged.id);
             store.devices.push(merged);
         }
-        self.save();
+        let saved = self.save();
         self.refresh_advert();
         self.changed();
+        saved
     }
 
     /// Asks a device in pairing mode to take this computer, with the code its
@@ -1627,10 +1663,15 @@ impl LinkHub {
             pushed_seq: 0,
             events_mark: 0,
         };
-        self.save_paired(device);
+        let saved = self.save_paired(device);
         self.mark_live(&id, &peer.host, port, None);
         let sync_id = id;
         self.spawn_initial_sync(sync_id.clone(), false);
+        // The pairing holds for this run whatever the disk does, but one that
+        // couldn't be written out is lost with the app, which must be said.
+        if let Err(e) = saved {
+            return Err(format!("Paired with {}, but this computer couldn't save it: {e}", peer.name));
+        }
         self.state().devices.into_iter().find(|d| d.id == sync_id).ok_or_else(|| "Paired, but lost track of it".to_string())
     }
 
@@ -1943,7 +1984,7 @@ impl LinkHub {
                 change(d);
             }
         }
-        self.save();
+        self.save_quietly();
     }
 
     /// The song files the device can hand over, named from the phone's own say
@@ -1971,7 +2012,7 @@ impl LinkHub {
             });
         }
         self.store.write().unwrap().files.insert(id.to_string(), files);
-        self.save();
+        self.save_quietly();
         self.changed();
         Ok(())
     }
