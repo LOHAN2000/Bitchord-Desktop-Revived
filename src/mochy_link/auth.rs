@@ -138,7 +138,9 @@ impl Verifier {
         let (id, nonce) = (parts[1], parts[3]);
         let key = key_of(id).ok_or(Refusal::Unknown)?;
         let time: i64 = parts[2].parse().map_err(|_| Refusal::Unsigned)?;
-        if (now_ms() - time).abs() > WINDOW_MS {
+        // The distance, not the difference: a wild time near i64's ends would
+        // overflow the subtraction on one side or the other.
+        if now_ms().abs_diff(time) > WINDOW_MS.unsigned_abs() {
             return Err(Refusal::Clock);
         }
         let expected = sign(&key, &canonical(&request.method, &request.path, &request.query, time, nonce, &request.body));
@@ -246,6 +248,19 @@ mod tests {
         assert_eq!(Verifier::default().verify(&req, |_| Some("secret".into())), Err(Refusal::Clock));
         let bare = request("GET", "/hello", &[], &[], b"");
         assert_eq!(Verifier::default().verify(&bare, |_| Some("secret".into())), Err(Refusal::Unsigned));
+    }
+
+    #[test]
+    fn a_time_from_the_end_of_the_clock_is_only_late() {
+        // A time near i64's ends must be turned away for the clock, not
+        // overflow the window's subtraction on one side or the other.
+        for time in [i64::MIN, i64::MAX] {
+            let nonce = "nonce";
+            let mac = sign("secret", &canonical("GET", "/hello", &HashMap::new(), time, nonce, &[]));
+            let auth = format!("{SCHEME} phone {time} {nonce} {mac}");
+            let req = request("GET", "/hello", &[], &[(HEADER, &auth)], b"");
+            assert_eq!(Verifier::default().verify(&req, |_| Some("secret".into())), Err(Refusal::Clock));
+        }
     }
 
     #[test]
