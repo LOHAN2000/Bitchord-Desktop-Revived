@@ -247,16 +247,22 @@ async fn read_request(socket: &mut TcpStream, remote: IpAddr) -> std::io::Result
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
     }
-    let length = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(MAX_BODY);
+    // A body longer than the server will read is turned away whole, not quietly
+    // cut down to the cap and handed on as if it were the whole thing.
+    let length = match headers.get("content-length") {
+        Some(v) => match v.parse::<usize>() {
+            Ok(l) if l <= MAX_BODY => l,
+            _ => return Ok(None),
+        },
+        None => 0,
+    };
     let mut body = buf[head_end + 4..].to_vec();
     while body.len() < length {
         let n = socket.read(&mut chunk).await?;
         if n == 0 {
-            break;
+            // Half a body is no body: a sender that stopped early isn't
+            // dispatched as if it had finished.
+            return Ok(None);
         }
         body.extend_from_slice(&chunk[..n]);
     }
