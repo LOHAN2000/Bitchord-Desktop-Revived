@@ -1078,20 +1078,28 @@ impl LinkHub {
             "/settings" => {
                 // A controller's settings land here as a whole set, one key at a time from an older phone.
                 if req.method == "POST" {
-                    let mut settings = self.settings.read().unwrap().clone();
-                    match body.get("values").and_then(|v| v.as_object()) {
-                        Some(values) => {
-                            if follow::apply(&mut settings, values) {
-                                self.emit(LinkEvent::Settings(settings));
+                    // Patches are applied to the settings the hub keeps, in arrival
+                    // order, and the merged set is what goes out: two patches in
+                    // before the UI's next tick must not have the second one carry
+                    // an older copy of the key the first one just set.
+                    let merged = {
+                        let mut settings = self.settings.write().unwrap();
+                        match body.get("values").and_then(|v| v.as_object()) {
+                            Some(values) => follow::apply(&mut settings, values).then(|| settings.clone()),
+                            None => {
+                                let key = body.get("key").and_then(|v| v.as_str()).unwrap_or_default();
+                                follow::apply_one(&mut settings, key, body.get("value").unwrap_or(&Value::Null)).then(|| settings.clone())
                             }
                         }
-                        None => {
-                            let key = body.get("key").and_then(|v| v.as_str()).unwrap_or_default();
-                            if !follow::apply_one(&mut settings, key, body.get("value").unwrap_or(&Value::Null)) {
-                                return Response::status(400, "unknown setting");
-                            }
-                            self.emit(LinkEvent::Settings(settings));
+                    };
+                    match merged {
+                        Some(merged) => self.emit(LinkEvent::Settings(merged)),
+                        // A whole-set patch with nothing this app takes is fine;
+                        // one key nothing knows is refused, as before.
+                        None if body.get("values").and_then(|v| v.as_object()).is_none() => {
+                            return Response::status(400, "unknown setting");
                         }
+                        None => {}
                     }
                 }
                 Response::json(&json!({ "settings": self.settings.read().unwrap().list() }))
