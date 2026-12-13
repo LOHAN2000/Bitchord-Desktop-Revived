@@ -2137,42 +2137,77 @@ impl LinkHub {
     /// One call to the steered device, a get without a body or a post with one,
     /// and the error says why it didn't go.
     pub async fn remote_call(&self, path: &str, body: Option<Value>) -> Result<Value, String> {
-        let target = self.remote.read().unwrap().as_ref().map(|r| (r.id.clone(), r.name.clone())).ok_or("Not steering anything")?;
-        let live = self.live_device(&target.0).ok_or_else(|| format!("{} isn't around", target.1))?;
+        let target = self.remote_target().ok_or("Not steering anything")?;
+        self.remote_call_on(target.0, target.1, path, body).await
+    }
+
+    /// One call to a device named by id, wherever it is: the target is the
+    /// caller's own say of it, so a command queued for one phone never lands on
+    /// whichever is steered by the time it runs.
+    async fn remote_call_on(&self, id: String, name: String, path: &str, body: Option<Value>) -> Result<Value, String> {
+        let live = self.live_device(&id).ok_or_else(|| format!("{name} isn't around"))?;
         let url = format!("{}{}", live.base(), path);
         let r = self
             .signed(&self.client, url, (&live.id, &live.key), body.as_ref())?
             .timeout(Duration::from_secs(8))
             .send()
             .await
-            .map_err(|_| format!("Couldn't reach {}", target.1))?;
+            .map_err(|_| format!("Couldn't reach {name}"))?;
         let status = r.status().as_u16();
         let text = r.text().await.unwrap_or_default();
         match status {
             200 => Ok(serde_json::from_str(&text).unwrap_or(json!({}))),
-            403 => Err(if text.is_empty() { format!("{} doesn't let this computer steer it", target.1) } else { text }),
-            409 => Err(format!("Open Mochy on {} first", target.1)),
-            _ => Err(format!("{} said no ({})", target.1, status)),
+            403 => Err(if text.is_empty() { format!("{name} doesn't let this computer steer it") } else { text }),
+            409 => Err(format!("Open Mochy on {name} first")),
+            _ => Err(format!("{name} said no ({status})")),
         }
     }
 
+    /// The steered phone's id and name, taken together so a queued command
+    /// names one phone rather than whichever is steered when it runs.
+    fn remote_target(&self) -> Option<(String, String)> {
+        self.remote.read().unwrap().as_ref().map(|r| (r.id.clone(), r.name.clone()))
+    }
+
+    /// Whether `id` is the phone steered right now.
+    fn steering(&self, id: &str) -> bool {
+        self.remote.read().unwrap().as_ref().is_some_and(|r| r.id == id)
+    }
+
     /// A button on the player: one control call at the steered device, the
-    /// whole `/control` body so every action shape goes through here.
+    /// whole `/control` body so every action shape goes through here. The phone
+    /// it's for is named when it's queued — steering ending or moving on by the
+    /// time it runs means the command goes nowhere rather than to another
+    /// phone — and a failure is said on the screen: the command was for the
+    /// phone, so nothing plays here in its place.
     pub fn remote_command(self: &Arc<Self>, body: Value) {
         let Some(runtime) = self.runtime.get().cloned() else { return };
+        let Some(target) = self.remote_target() else { return };
         let hub = self.clone();
         runtime.spawn(async move {
-            let _ = hub.remote_call("/control", Some(body)).await;
+            if !hub.steering(&target.0) {
+                return;
+            }
+            if let Err(message) = hub.remote_call_on(target.0, target.1, "/control", Some(body)).await {
+                hub.emit(LinkEvent::Toast { message });
+            }
         });
     }
 
     /// A queue picked here plays on the steered device instead; the hub's own
-    /// thread sends it, windowed the way the phone takes it.
+    /// thread sends it, windowed the way the phone takes it. Bound to the phone
+    /// it was picked for, and a refusal is said on the screen.
     pub fn remote_play_async(self: &Arc<Self>, songs: Vec<Track>, index: usize, position: f64, mode: &'static str) {
         let Some(runtime) = self.runtime.get().cloned() else { return };
+        let Some(target) = self.remote_target() else { return };
         let hub = self.clone();
         runtime.spawn(async move {
-            let _ = hub.remote_play(songs, index, position, mode, None).await;
+            if !hub.steering(&target.0) {
+                return;
+            }
+            if let Err(message) = hub.remote_play(target, songs, index, position, mode, None).await {
+                hub.emit(LinkEvent::Toast { message });
+            }
         });
     }
 
@@ -2251,7 +2286,7 @@ impl LinkHub {
 
     /// A queue picked here plays on the steered device instead, and a long one
     /// goes over as a window around the picked song.
-    pub async fn remote_play(&self, songs: Vec<Track>, index: usize, position: f64, mode: &str, title: Option<String>) -> Result<(), String> {
+    pub async fn remote_play(&self, target: (String, String), songs: Vec<Track>, index: usize, position: f64, mode: &str, title: Option<String>) -> Result<(), String> {
         let playable: Vec<&Track> = songs.iter().collect();
         let (window, start) = if mode == "play" {
             let from = index.saturating_sub(50);
@@ -2270,7 +2305,7 @@ impl LinkHub {
         if let Some(t) = title {
             body["title"] = Value::String(t);
         }
-        self.remote_call(path, Some(body)).await?;
+        self.remote_call_on(target.0, target.1, path, Some(body)).await?;
         self.poll_remote().await;
         Ok(())
     }
@@ -2283,8 +2318,10 @@ impl LinkHub {
         let id = id.to_owned();
         runtime.spawn(async move {
             let _ = hub.remote_start(&id).await;
-            if !songs.is_empty() {
-                let _ = hub.remote_play(songs, index, position, "play", None).await;
+            if !songs.is_empty()
+                && let Some(view) = hub.remote_view()
+            {
+                let _ = hub.remote_play((view.id, view.name), songs, index, position, "play", None).await;
             }
         });
     }
@@ -2292,10 +2329,17 @@ impl LinkHub {
     /// The steered device's queue jumps or drops one of its rows.
     pub fn remote_queue(self: &Arc<Self>, what: &str, index: i64) {
         let Some(runtime) = self.runtime.get().cloned() else { return };
+        let Some(target) = self.remote_target() else { return };
         let hub = self.clone();
         let what = what.to_owned();
         runtime.spawn(async move {
-            let _ = hub.remote_call(&format!("/{}", what), Some(json!({ "index": index }))).await;
+            if !hub.steering(&target.0) {
+                return;
+            }
+            let path = format!("/{}", what);
+            if let Err(message) = hub.remote_call_on(target.0, target.1, &path, Some(json!({ "index": index }))).await {
+                hub.emit(LinkEvent::Toast { message });
+            }
         });
     }
 }
