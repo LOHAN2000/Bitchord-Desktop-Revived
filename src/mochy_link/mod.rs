@@ -1886,18 +1886,17 @@ impl LinkHub {
 
         if device.mirror_library {
             // The liked set this device already took, so only what changed goes again.
-            let (added, unliked) = {
+            let (added, unliked, taken) = {
                 let library: Vec<String> = self.library.read().unwrap().iter().map(|t| t.id.clone()).collect();
                 let known: HashSet<String> = library.iter().cloned().collect();
                 let previous: HashSet<String> = self.pushed.read().unwrap().get(id).cloned().unwrap_or_default().into_iter().collect();
-                (
-                    library
-                        .iter()
-                        .filter(|song| !previous.contains(*song))
-                        .cloned()
-                        .collect::<Vec<String>>(),
-                    previous.difference(&known).cloned().collect::<Vec<String>>(),
-                )
+                let added = library
+                    .iter()
+                    .filter(|song| !previous.contains(*song))
+                    .cloned()
+                    .collect::<Vec<String>>();
+                let unliked = previous.difference(&known).cloned().collect::<Vec<String>>();
+                (added, unliked, previous)
             };
             if !added.is_empty() || !unliked.is_empty() {
                 let library = self.library.read().unwrap().clone();
@@ -1911,14 +1910,23 @@ impl LinkHub {
                 };
                 let sent = call.send().await;
                 match sent {
-                    Ok(r) if r.status().is_success() => summary.push(format!("sent {} likes", added.len())),
+                    Ok(r) if r.status().is_success() => {
+                        summary.push(format!("sent {} likes", added.len()));
+                        // The acknowledgment is the payload the phone took, added to
+                        // the last one: a like made while the call was out wasn't in
+                        // it, so it stays owed to the next sync rather than counting
+                        // as delivered. The unlikes leave the record the same way.
+                        let mut taken = taken;
+                        taken.extend(added.iter().cloned());
+                        for gone in &unliked {
+                            taken.remove(gone);
+                        }
+                        self.pushed.write().unwrap().insert(id.to_string(), taken.into_iter().collect());
+                    }
+                    // Mirroring is off over there: nothing was applied, so the likes
+                    // stay pending — the gap between syncs paces the next try.
                     Ok(r) if r.status().as_u16() == 403 => {}
                     _ => return Err(format!("Couldn't send likes to {}", device.name)),
-                }
-                {
-                    // Taken even when it didn't go, or a device that refused once would be asked for the whole library again.
-                    let library: Vec<String> = self.library.read().unwrap().iter().map(|t| t.id.clone()).collect();
-                    self.pushed.write().unwrap().insert(id.to_string(), library);
                 }
             }
         }
