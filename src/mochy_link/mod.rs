@@ -1145,6 +1145,9 @@ impl LinkHub {
     /// [`Self::songs_for`], each kept song with the place it held in the wire's
     /// list: the places let a caller tell which song an index names after the
     /// ones that can't play here were dropped, instead of the row after them.
+    /// The explicit songs this computer hides are dropped the same way, so the
+    /// row a phone picked — when that one is hidden — is a refusal in `/play`,
+    /// not its clean neighbour.
     fn songs_for_placed(&self, device: &PairedDevice, list: Option<&Value>) -> Vec<(usize, Track)> {
         let files: HashSet<String> = self
             .store
@@ -1154,6 +1157,7 @@ impl LinkHub {
             .get(&device.id)
             .map(|f| f.iter().map(|f| f.song.id.clone()).collect())
             .unwrap_or_default();
+        let hide_explicit = self.settings.read().unwrap().hide_explicit;
         list.and_then(|l| l.as_array())
             .map(|a| {
                 a.iter()
@@ -1163,7 +1167,7 @@ impl LinkHub {
             })
             .unwrap_or_default()
             .into_iter()
-            .filter(|(_, s)| !(s.id.starts_with("LOCAL_") || (files.contains(&s.id) && s.id.len() != 11)))
+            .filter(|(_, s)| !((hide_explicit && s.explicit) || s.id.starts_with("LOCAL_") || (files.contains(&s.id) && s.id.len() != 11)))
             .collect()
     }
 
