@@ -493,15 +493,27 @@ impl App {
         // While a phone is steered the queue on show is its mirror: the session
         // saves the desktop's own queue, the one that comes back when steering
         // ends, so a restart picks the desktop up and not the phone's songs.
-        let (queue, index, unshuffled) = match self.steer_saved_queue() {
+        let (queue, index, unshuffled, from_steer) = match self.steer_saved_queue() {
             Some(saved) => {
                 let (queue, index) = saved.saved()?;
-                (queue.to_vec(), index, saved.saved_order())
+                (queue.to_vec(), index, saved.saved_order(), true)
             }
             None => {
                 let (queue, index) = self.queue.saved()?;
-                (queue.to_vec(), index, self.queue.saved_order())
+                (queue.to_vec(), index, self.queue.saved_order(), false)
             }
+        };
+        // The song version standing in for the current one goes with the queue
+        // it belongs to, checked against that queue's own row: playing_as()
+        // reads the phone mirror's current while a phone is steered, and would
+        // drop the alternate exactly when it's the saved queue's to keep.
+        let playing_as = if from_steer {
+            self.playing_as
+                .as_ref()
+                .filter(|p| p.generation == self.generation && queue.get(index).is_some_and(|t| t.id == p.listed))
+                .map(|p| p.song.clone())
+        } else {
+            self.playing_as().cloned()
         };
         serde_json::to_string(&Session {
             queue,
@@ -509,7 +521,7 @@ impl App {
             position_ms: self.resume_at.unwrap_or_else(|| self.audio.status.position()).as_millis() as u64,
             duration_ms: self.audio.status.duration_ms.load(Ordering::Relaxed),
             listened_at: if self.playing() { crate::unix_secs() } else { self.listened_at },
-            playing_as: self.playing_as().cloned(),
+            playing_as,
             unshuffled,
         })
         .ok()
