@@ -227,12 +227,18 @@ fn tick_link(app: &mut App) {
             }
             LinkEvent::Settings(settings) => {
                 // A controller's settings win here, exactly the ones that follow.
+                // Each also goes to whoever does its work — the skip-silence and
+                // quality setters, the explicit filter's — or the saved value
+                // says one thing and what plays here keeps doing another.
                 app.normalize = if settings.normalize { crate::audio::Normalize::Normal } else { crate::audio::Normalize::Off };
                 app.audio.set_normalize(app.normalize);
                 app.skip_silence = settings.skip_silence;
+                app.audio.set_skip_silence(settings.skip_silence);
                 app.autoplay = settings.autoplay;
                 app.high_quality = settings.high_quality;
+                app.backend.set_high_quality(settings.high_quality);
                 app.hide_explicit = settings.hide_explicit;
+                app.set_hide_explicit();
             }
             LinkEvent::Paired { name } => app.connect.on_paired(name),
             LinkEvent::Toast { message } => app.toast(message),
