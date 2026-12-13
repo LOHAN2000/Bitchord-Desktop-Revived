@@ -2311,18 +2311,36 @@ impl LinkHub {
     }
 
     /// Moves what plays here onto a device from the same spot in the same song,
-    /// and steers it from then on.
+    /// and steers it from then on. The queue is offered before steering is
+    /// published: a phone that refuses playback — or has gone — leaves the
+    /// desktop playing exactly as it was, with the refusal said on the screen
+    /// and success said only once the phone has taken the songs.
     pub fn hand_over(self: &Arc<Self>, id: &str, songs: Vec<Track>, index: usize, position: f64) {
         let Some(runtime) = self.runtime.get().cloned() else { return };
+        let Some(name) = self.store.read().unwrap().devices.iter().find(|d| d.id == id).map(|d| d.name.clone()) else { return };
         let hub = self.clone();
         let id = id.to_owned();
         runtime.spawn(async move {
-            let _ = hub.remote_start(&id).await;
-            if !songs.is_empty()
-                && let Some(view) = hub.remote_view()
-            {
-                let _ = hub.remote_play((view.id, view.name), songs, index, position, "play", None).await;
+            if songs.is_empty() {
+                // Nothing to hand over: only steering begins, as before.
+                if let Err(message) = hub.remote_start(&id).await {
+                    hub.emit(LinkEvent::Toast { message });
+                }
+                return;
             }
+            // The play goes out before steering is published, so a refusal lands
+            // with the desktop untouched: its playback was never paused and its
+            // queue never set aside for a phone that wouldn't take them.
+            if let Err(message) = hub.remote_play((id.clone(), name.clone()), songs, index, position, "play", None).await {
+                hub.emit(LinkEvent::Toast { message });
+                return;
+            }
+            // Accepted: the player shows the phone from here on.
+            if let Err(message) = hub.remote_start(&id).await {
+                hub.emit(LinkEvent::Toast { message });
+                return;
+            }
+            hub.emit(LinkEvent::Toast { message: format!("Playing on {name}.") });
         });
     }
 

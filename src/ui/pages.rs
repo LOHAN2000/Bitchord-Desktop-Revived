@@ -4315,8 +4315,10 @@ pub(super) fn play_on_menu(app: &mut App, btn: &egui::Response, width: f32) {
                             app.resume_at.unwrap_or_else(|| app.audio.status.position_smooth()).as_secs_f64()
                         };
                         let songs = app.current().map(|_| app.queue.tracks.clone()).unwrap_or_default();
+                        // The hub says both ends of it: the refusal when the
+                        // phone turns the queue away, and "Playing on …" only
+                        // once it has taken them.
                         app.connect.link.hand_over(&d.id, songs, app.queue.index.unwrap_or(0), position);
-                        app.toast(format!("Playing on {}.", d.name));
                         ui.close();
                     }
                 }
