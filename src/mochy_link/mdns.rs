@@ -116,8 +116,12 @@ impl Mdns {
     pub fn peers(&self, service: &str) -> Vec<Peer> {
         let all = self.found.lock().unwrap();
         let mut list: Vec<Peer> = all.get(service).map(|m| m.values().cloned().collect()).unwrap_or_default();
-        list.sort_by(|a, b| a.name.cmp(&b.name));
+        // The same phone can answer under two fullnames while its old announce
+        // ages out, and dedup only drops neighbours: meet the ids first, then
+        // put the rows back in name order.
+        list.sort_by(|a, b| a.id.cmp(&b.id));
         list.dedup_by(|a, b| a.id == b.id);
+        list.sort_by(|a, b| a.name.cmp(&b.name));
         list
     }
 
