@@ -1324,11 +1324,15 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     if r.clicked() && enabled {
         app.prev();
     }
-    let (r, h, p) = btn(ui, 2, "play", if app.playing() || app.buffering { "Pause" } else { "Play" }, enabled);
+    // The play state is the steered phone's own, as the video controls read it:
+    // local audio is paused under a phone, so app.playing() would show Play on
+    // a phone that's playing and pause it on the first press.
+    let steered_playing = playing(app) || app.buffering;
+    let (r, h, p) = btn(ui, 2, "play", if steered_playing { "Pause" } else { "Play" }, enabled);
     let c = r.rect.center();
     let size = icons[2] * (1.0 - 0.1 * p);
     let mark = ink(h, 1.0, dim);
-    let morph = theme::anim_bool(ui.ctx(), "np-play-morph", app.playing() || app.buffering, 0.18);
+    let morph = theme::anim_bool(ui.ctx(), "np-play-morph", steered_playing, 0.18);
     if app.buffering {
         let a = now as f32 * 6.0;
         let pts: Vec<egui::Pos2> = (0..16).map(|i| c + vec2((a + i as f32 * 0.24).cos(), (a + i as f32 * 0.24).sin()) * 11.0).collect();
