@@ -44,6 +44,9 @@ pub struct ConnectUi {
     sub: DevicesSub,
     device_name_draft: String,
     device_name_synced: bool,
+    /// A name the Android host saved but Mochy couldn't write out: Save stays
+    /// up for it, so the retry is a click and not a different name first.
+    device_name_owed: bool,
     /// The settings as they last went to the link, so only what moved since
     /// goes again.
     settings_pushed: Option<FollowSettings>,
@@ -93,6 +96,7 @@ impl ConnectUi {
             sub: DevicesSub::Main,
             device_name_draft: String::new(),
             device_name_synced: false,
+            device_name_owed: false,
             settings_pushed: None,
             peer_codes: std::collections::HashMap::new(),
             show_address_form: false,
@@ -945,7 +949,11 @@ fn render_main(app: &mut App, ui: &mut Ui) {
             ui.add_space(6.0);
             input_box(ui, &mut app.connect.device_name_draft, &link_name, 40, ui.available_width() - 150.0);
             let changed = app.connect.device_name_draft.trim() != link_name.trim()
-                || app.connect.device_name_draft.trim() != snap.device_name.trim();
+                || app.connect.device_name_draft.trim() != snap.device_name.trim()
+                // A name Mochy couldn't write out is still owed to it: Save
+                // stays up, so the fix is a click and not a different name
+                // first.
+                || app.connect.device_name_owed;
             if action_pill(ui, egui::Id::new("dev-name-save"), "Save", false, changed).clicked() && changed {
                 let name = app.connect.device_name_draft.trim().to_owned();
                 match app.connect.host.set_device_name(&name) {
@@ -957,7 +965,10 @@ fn render_main(app: &mut App, ui: &mut Ui) {
                     Ok(saved) => {
                         app.connect.device_name_draft = saved.clone();
                         if app.connect.link.update_self(Some(saved), None) {
+                            app.connect.device_name_owed = false;
                             app.toast("Updated device name.");
+                        } else {
+                            app.connect.device_name_owed = true;
                         }
                     }
                     Err(err) => app.toast(format!("Failed to save PC name: {err}")),
