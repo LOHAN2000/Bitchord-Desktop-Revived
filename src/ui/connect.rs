@@ -74,8 +74,10 @@ impl ConnectUi {
         crate::firewall::init(backend.data_dir().to_owned());
         std::thread::spawn(|| {
             let outcome = crate::firewall::ensure(false);
-            if let Some(msg) = crate::firewall::message(outcome, false) {
-                FIREWALL_NOTE.get_or_init(|| msg.to_owned());
+            if let Some(msg) = crate::firewall::message(outcome, false)
+                && let Ok(mut note) = FIREWALL_NOTE.lock()
+            {
+                *note = Some(msg.to_owned());
             }
         });
         Self {
@@ -133,8 +135,9 @@ impl ConnectUi {
 }
 
 /// The firewall thread's toast, handed to the UI thread: egui isn't there off the
-/// main thread.
-static FIREWALL_NOTE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// main thread. A slot each note is taken out of, not a lock-and-hold: a note
+/// is toasted once, and a later repair result replaces one still waiting.
+static FIREWALL_NOTE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// Runs once per frame in `App::update`: the BitChord Android companion's
 /// commands and playback bridge, then the Mochy Link's — phone commands, the
@@ -208,8 +211,12 @@ fn tick_connect(app: &mut App, ctx: &egui::Context) {
 fn tick_link(app: &mut App) {
     // The steered phone comes first: what plays decides everything else this frame.
     app.steer_follow();
-    if let Some(msg) = FIREWALL_NOTE.get() {
-        app.toast(msg.to_owned());
+    // One note per check, not one per frame: a repeated toast would put the
+    // firewall over every other message and keep committing its own Undo.
+    if let Ok(mut note) = FIREWALL_NOTE.lock()
+        && let Some(msg) = note.take()
+    {
+        app.toast(msg);
     }
     // Who is signed in here, for the phone's say of this computer beside its name.
     app.connect.link.update_user(app.account_name.clone());
@@ -248,8 +255,10 @@ fn tick_link(app: &mut App) {
                 // PowerShell on Windows).
                 std::thread::spawn(|| {
                     let outcome = crate::firewall::ensure(true);
-                    if let Some(msg) = crate::firewall::message(outcome, true) {
-                        FIREWALL_NOTE.get_or_init(|| msg.to_owned());
+                    if let Some(msg) = crate::firewall::message(outcome, true)
+                        && let Ok(mut note) = FIREWALL_NOTE.lock()
+                    {
+                        *note = Some(msg.to_owned());
                     }
                 });
             }
