@@ -4375,6 +4375,11 @@ pub(super) fn play_on_menu(app: &mut App, btn: &egui::Response, width: f32) {
         });
     });
     if let Some((to, name)) = pick {
+        // A destination picked here is this computer's own sound again, so
+        // whatever phone was being steered lets go: its control ends and the
+        // queue set aside for it comes back, rather than the speaker changing
+        // while the buttons still steer the phone.
+        app.connect.link.remote_stop();
         app.audio.send(crate::audio::AudioCmd::SetDestination(to.clone()));
         app.destination = to;
         app.destination_name = name;
