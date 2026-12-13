@@ -116,8 +116,13 @@ impl Mdns {
     pub fn peers(&self, service: &str) -> Vec<Peer> {
         let all = self.found.lock().unwrap();
         let mut list: Vec<Peer> = all.get(service).map(|m| m.values().cloned().collect()).unwrap_or_default();
-        list.sort_by(|a, b| a.name.cmp(&b.name));
+        // Sorted by id so the dedup sees the same device's two names beside
+        // each other, whatever their names say — a device that renamed without
+        // a goodbye can sit twice in the cache until its record expires. The
+        // name order the page shows goes back afterwards.
+        list.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.name.cmp(&b.name)));
         list.dedup_by(|a, b| a.id == b.id);
+        list.sort_by(|a, b| a.name.cmp(&b.name));
         list
     }
 
