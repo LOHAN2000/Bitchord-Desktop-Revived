@@ -2,19 +2,18 @@
 //! queue, and every control goes to the phone; this computer's own queue waits
 //! aside until it stops (Mochy Link).
 
+use super::queue::Queue;
 use super::{App, Repeat};
 use crate::mochy_link::RemoteView;
 use crate::model::Track;
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// This computer's own queue, set aside while the player shows the phone's.
+/// This computer's own queue, set aside whole while the player shows the phone's:
+/// its pending playlist pages keep coming to it, so it plays on finished when
+/// steering ends.
 pub(crate) struct Steer {
-    queue: Vec<Track>,
-    index: Option<usize>,
-    repeat: Repeat,
-    /// Shuffle as it was: the order the tail goes back to.
-    shuffle_original: Option<Vec<Track>>,
+    queue: Queue,
 }
 
 impl App {
@@ -64,12 +63,13 @@ impl App {
         // A handoff half-done keeps the outgoing song on the player; the phone's
         // song shows from here on, so the hold can't outlive the queue it held.
         self.mix_from = None;
-        self.steer = Some(Steer {
-            queue: std::mem::take(&mut self.queue.tracks),
-            index: self.queue.index,
-            repeat: self.queue.repeat,
-            shuffle_original: self.queue.shuffle_original.take(),
-        });
+        // The whole queue goes aside — pending playlist pages and all — and a
+        // mirror of the phone's takes its place on the player. The mirror keeps
+        // the desktop's say of what it hides, since a phone's play is filtered
+        // here the same either way.
+        let mut mirror = Queue::new(self.queue.repeat);
+        mirror.hide_explicit = self.queue.hide_explicit;
+        self.steer = Some(Steer { queue: std::mem::replace(&mut self.queue, mirror) });
         self.connect.link.remote_watch(true);
         self.drop_pending_play();
     }
@@ -106,10 +106,7 @@ impl App {
     /// starts playing by surprise.
     fn steer_end(&mut self) {
         let Some(steer) = self.steer.take() else { return };
-        self.queue.tracks = steer.queue;
-        self.queue.index = steer.index;
-        self.queue.repeat = steer.repeat;
-        self.queue.shuffle_original = steer.shuffle_original;
+        self.queue = steer.queue;
         self.connect.link.remote_watch(false);
         match self.current().cloned() {
             Some(song) => {
@@ -118,6 +115,23 @@ impl App {
             }
             None => {}
         }
+    }
+
+    /// The next page of a playlist while the player shows a phone: taken by the
+    /// desktop queue set aside with steering when that's what it was filling
+    /// from, so it finishes coming in and plays on whole when steering ends.
+    /// False when the page belongs to no queue of this player's, and the
+    /// mirror on screen would only throw it away next frame.
+    pub(super) fn steer_fill_page(&mut self, id: &str, load: u64, page: &[Track], more: bool) -> bool {
+        let Some(steer) = self.steer.as_mut() else { return false };
+        if !steer.queue.fill.as_ref().is_some_and(|f| f.id == id && f.load == load) {
+            return false;
+        }
+        // Nothing drives the audio for the saved queue — it waits paused, so the
+        // page only joins it, and its fill completes the same as it would have.
+        let playing_it = self.queue_source == Some(crate::model::Target::Playlist(id.to_owned()));
+        steer.queue.fill_from(id, load, page.to_vec(), more, playing_it);
+        true
     }
 
     /// The phone's position runs on from when it last said, while it plays.

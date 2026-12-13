@@ -233,6 +233,13 @@ impl App {
 
     /// The next songs of a playlist played before all of it was in join the queue.
     fn fill_queue(&mut self, id: &str, load: u64, tracks: Vec<Track>, more: bool) {
+        // While the player shows a phone, the queue on screen is its mirror: a
+        // page goes where the fill it belongs to lives — the desktop queue set
+        // aside with steering — and never into the mirror, which the next frame
+        // would only throw away.
+        if self.steered().is_some() && self.steer_fill_page(id, load, &tracks, more) {
+            return;
+        }
         let playing_it = self.queue_source == Some(Target::Playlist(id.to_owned()));
         let saved = match &mut self.undo {
             Some(super::undo::Undo::Queue(saved)) => Some(saved),
