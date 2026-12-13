@@ -9,6 +9,16 @@ use crate::model::Track;
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// How long a volume asked of the phone stands in for its own say: a poll or
+/// two at the pace a steered phone is read, so a second turn of the wheel
+/// before then starts where the first ended, and a phone that never took the
+/// ask is heard again soon enough.
+const VOLUME_PENDING_MS: i64 = 2500;
+
+fn unix_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
 /// This computer's own queue, set aside whole while the player shows the phone's:
 /// its pending playlist pages keep coming to it, so it plays on finished when
 /// steering ends.
@@ -22,6 +32,10 @@ pub(crate) struct Steer {
     /// land in that window wait here with it, sent only once the phone has
     /// taken the list — a refusal never hears them.
     remote_fill_pending: Option<(QueueFill, Vec<(Vec<Track>, bool)>)>,
+    /// The volume this side last asked the phone for, with when: the wheel and
+    /// the mute turn from it, so a second turn before the phone's next say
+    /// starts where the first ended rather than where the phone last was.
+    volume_pending: Option<(f32, i64)>,
 }
 
 /// Where a playlist's next page goes while the player shows a phone.
@@ -90,7 +104,7 @@ impl App {
         // here the same either way.
         let mut mirror = Queue::new(self.queue.repeat);
         mirror.hide_explicit = self.queue.hide_explicit;
-        self.steer = Some(Steer { queue: std::mem::replace(&mut self.queue, mirror), remote_fill: None, remote_fill_pending: None });
+        self.steer = Some(Steer { queue: std::mem::replace(&mut self.queue, mirror), remote_fill: None, remote_fill_pending: None, volume_pending: None });
         self.connect.link.remote_watch(true);
         self.drop_pending_play();
     }
@@ -101,6 +115,17 @@ impl App {
         let changed = self.shown().map(|t| &t.id) != remote.song.as_ref().map(|s| &s.id);
         if self.steer.is_none() {
             return;
+        }
+        // The phone's say of its volume settles the level this side asked for:
+        // equal is the ask landing, so the pending is done. A say that differs
+        // from the one before while nothing was asked means it moved on its
+        // own, and its own level is what the next turn starts from.
+        if let Some(steer) = self.steer.as_mut() {
+            if let Some(now) = remote.volume
+                && steer.volume_pending.is_some_and(|(level, _)| level == now)
+            {
+                steer.volume_pending = None;
+            }
         }
         self.queue.tracks = remote.song.clone().into_iter().chain(remote.up_next.iter().map(|(_, s)| s.clone())).collect();
         self.queue.index = remote.song.is_some().then_some(0);
@@ -213,6 +238,30 @@ impl App {
             fill = (!done).then_some(taken);
         }
         steer.remote_fill = fill;
+    }
+
+    /// The volume the wheel and the mute turn from while a phone is steered:
+    /// the level this side last asked for, held only until the phone could
+    /// have answered it, and its own last say otherwise. None when no phone is
+    /// steered or one too old to say its volume.
+    pub(super) fn steer_volume_now(&self) -> Option<f32> {
+        let steer = self.steer.as_ref()?;
+        // The pending only holds as long as a poll or two would take to hear it
+        // back: past that, the phone's say is the fresher one.
+        steer
+            .volume_pending
+            .filter(|&(_, at)| (unix_ms() - at).abs() <= VOLUME_PENDING_MS)
+            .map(|(level, _)| level)
+            .or_else(|| self.connect.link.remote_view().and_then(|r| r.volume))
+    }
+
+    /// A volume asked of the steered phone, remembered so the next turn starts
+    /// from it rather than from the phone's last say, which hasn't heard the
+    /// first turn yet.
+    pub(super) fn steer_volume_sent(&mut self, level: f32) {
+        if let Some(steer) = self.steer.as_mut() {
+            steer.volume_pending = Some((level, unix_ms()));
+        }
     }
 
     /// The desktop queue set aside while the player shows the phone's, for the

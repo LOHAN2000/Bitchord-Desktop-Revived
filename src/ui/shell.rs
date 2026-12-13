@@ -1680,13 +1680,17 @@ pub(super) fn normalization_note(app: &App) -> Option<String> {
 /// The volume the controls show and turn: a steered phone that says its volume,
 /// this computer's own speaker otherwise.
 pub(super) fn volume_now(app: &App) -> f32 {
-    app.steered().and_then(|r| r.volume).unwrap_or_else(|| app.audio.volume())
+    // While a phone is steered, the level this side last asked it for stands
+    // in until the phone could have answered — two turns of the wheel before
+    // the next poll would otherwise send the same level twice.
+    app.steer_volume_now().unwrap_or_else(|| app.audio.volume())
 }
 
 /// One volume change, aimed where it belongs: the steered phone that reports a
 /// volume, or this computer's own speaker.
 pub(super) fn set_volume(app: &mut App, level: f32) {
-    if app.steered().and_then(|r| r.volume).is_some() {
+    if app.steer_volume_now().is_some() {
+        app.steer_volume_sent(level);
         app.connect.link.remote_command(serde_json::json!({ "action": "volume", "value": level }));
     } else {
         app.audio.set_volume(level);
