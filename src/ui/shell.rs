@@ -371,6 +371,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     // Drag-to-reorder and right-click-to-hide results, applied once the rows are done.
     let mut reorder: Option<(String, String)> = None;
     let mut hide: Option<String> = None;
+    let drag_key = egui::Id::unique("sidebar-pl-drag");
 
     let transferring = super::transfer::sidebar_visible(app, ui.input(|i| i.time));
     // A downloaded update (Restart), or for a packaged copy a new one that's out (its notes).
@@ -450,7 +451,6 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 Target::Playlist(id) => app.pinned.iter().position(|p| p == id).unwrap_or(usize::MAX),
                 _ => usize::MAX,
             });
-            let drag_key = egui::Id::unique("sidebar-pl-drag");
             let dragging: Option<String> = ui.data(|d| d.get_temp(drag_key));
             let down = ui.input(|i| i.pointer.any_down());
             let pointer = ui.input(|i| i.pointer.interact_pos());
@@ -540,9 +540,6 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     app.actions.push(Action::Open(c.target.clone()));
                 }
             }
-            if ui.input(|i| i.pointer.any_released()) {
-                ui.data_mut(|d| d.remove_temp::<String>(drag_key));
-            }
             match song_dropped {
                 Some((id, t)) if id == LIKED_MUSIC => {
                     app.actions.push(Action::Like(t, true));
@@ -553,6 +550,13 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             }
         });
     });
+    // The release that ends a playlist drag, wherever the list has gone by then: in a low
+    // window the list above is skipped altogether, and the dragged playlist's id left behind
+    // in temp data would reorder it onto the next playlist pressed once the window grows
+    // again. After the rows, so a drop still reads as a drag on its release frame.
+    if ui.input(|i| i.pointer.any_released()) {
+        ui.data_mut(|d| d.remove_temp::<String>(drag_key));
+    }
     if let Some(id) = hide {
         app.hidden_playlists.insert(id);
     }
