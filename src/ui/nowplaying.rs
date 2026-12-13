@@ -1486,18 +1486,27 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
     };
     let accent = app.accent_color();
     let centered = narrow || style.align == crate::preset::Align::Center;
-    let playing = if let Some(remote) = app.steered() { remote.playing } else if app.mix_hold().is_some() { app.audio.status.outgoing_playing() } else { app.playing() };
-    // Audible position: the device plays what the player hands it a buffer later. A
-    // handoff's first half is still the outgoing song's tail, which lines up with it.
-    let pos = match app.mix_hold() {
-        Some(h) => app.mix_hold_pos(h) as f64 - app.audio.status.latency().as_secs_f64(),
-        None => {
-            let pos = app.audio.status.position_smooth().as_secs_f64();
-            // A paused position already reflects the last heard audio or a seek target.
-            if playing { pos - app.audio.status.latency().as_secs_f64() } else { pos }
-        }
+    // The steered phone runs the clock on its own timeline: its position and
+    // play state, and the plain rate it plays at. Locally the audible position
+    // and the speed come from the audio thread, with an Automix handoff's own say.
+    let (pos, playing, speed) = if let Some(remote) = app.steered() {
+        let playing = remote.playing;
+        (app.steer_position(), playing, 1.0)
+    } else {
+        let playing = if app.mix_hold().is_some() { app.audio.status.outgoing_playing() } else { app.playing() };
+        // Audible position: the device plays what the player hands it a buffer later. A
+        // handoff's first half is still the outgoing song's tail, which lines up with it.
+        let pos = match app.mix_hold() {
+            Some(h) => app.mix_hold_pos(h) as f64 - app.audio.status.latency().as_secs_f64(),
+            None => {
+                let pos = app.audio.status.position_smooth().as_secs_f64();
+                // A paused position already reflects the last heard audio or a seek target.
+                if playing { pos - app.audio.status.latency().as_secs_f64() } else { pos }
+            }
+        };
+        (pos, playing, app.audio.status.speed() as f64)
     };
-    let pos = app.lyric_clock.tick(pos, playing, now, app.audio.status.speed() as f64);
+    let pos = app.lyric_clock.tick(pos, playing, now, speed);
     let t = pos - app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == Sync::Word);
     let (roman, trans) = decorations(
         app.show_roman,
