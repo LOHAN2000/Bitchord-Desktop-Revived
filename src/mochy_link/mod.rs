@@ -798,7 +798,11 @@ impl LinkHub {
             }
         }
         let pairing = self.pairing.lock().unwrap().as_ref().map(|p| (p.code.clone(), p.port));
-        let name = self.name();
+        // Read out of the store guard state() already holds: taking the read lock
+        // again is a second one, and a writer queued in between (an inbound
+        // device's seen) can wedge the two against each other.
+        let custom = store.device_name.trim();
+        let name = (!custom.is_empty()).then(|| custom.to_owned()).unwrap_or_else(default_device_name);
         let pairing_name = name.clone();
         let controller = self
             .controller
