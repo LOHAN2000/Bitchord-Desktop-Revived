@@ -934,9 +934,13 @@ impl LinkHub {
                 None => Response::status(404, ""),
             },
             "/changes" if req.method == "POST" => {
-                if device.mirror_library {
-                    self.apply_incoming(&req.json()).await;
+                // A device with mirroring off is told so, not left to answer yes:
+                // the other side would count its likes as taken when they were
+                // turned away, and never send them again.
+                if !device.mirror_library {
+                    return Response::status(403, "library sharing is off");
                 }
+                self.apply_incoming(&req.json()).await;
                 Response::ok()
             }
             "/unlink" if req.method == "POST" => {
