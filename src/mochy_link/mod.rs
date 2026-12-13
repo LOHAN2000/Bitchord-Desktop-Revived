@@ -32,6 +32,9 @@ const MAX_WRONG_TRIES: u32 = 5;
 /// nonce: the call never left, which a caller that records a delivery has to
 /// tell apart from a phone that turned one away.
 const SIGNING_FAILED: &str = "couldn't sign the call";
+/// What publishing steering says when a newer choice took the handoff's turn
+/// while its play was out: nothing was replaced and nothing is announced.
+const SUPERSEDED: &str = "superseded";
 // A device that hasn't said hello for this long is closed or gone.
 const LIVE_FOR_MS: i64 = 70_000;
 const HEARTBEAT: Duration = Duration::from_secs(20);
@@ -338,6 +341,10 @@ pub struct LinkHub {
     /// turned a set away or couldn't be reached keeps the set owed, but not so
     /// owed that every answered poll asks for it again.
     settings_quiet_until: Mutex<i64>,
+    /// Names each steering choice, moved on by every publish and every end: a
+    /// handoff in flight checks it before committing, so an older handoff can
+    /// never overwrite a newer choice that arrived while its play was out.
+    steer_gen: AtomicI64,
     verifier: Mutex<auth::Verifier>,
     /// How far each device's clock runs ahead of this one's, learned when it turned a call away for the time.
     skews: Mutex<HashMap<String, i64>>,
@@ -580,6 +587,7 @@ impl LinkHub {
             controller: RwLock::new(None),
             followed: Mutex::new(None),
             settings_quiet_until: Mutex::new(0),
+            steer_gen: AtomicI64::new(0),
             verifier: Mutex::new(auth::Verifier::default()),
             skews: Mutex::new(HashMap::new()),
             strikes: Mutex::new(HashMap::new()),
@@ -2145,6 +2153,14 @@ impl LinkHub {
 
     /// Starts steering a paired device; the player shows what it plays.
     pub async fn remote_start(&self, id: &str) -> Result<RemoteView, String> {
+        self.remote_start_at(self.steer_gen.fetch_add(1, Ordering::Relaxed) + 1, id).await
+    }
+
+    /// Steering published for the holder of `turn`, and the last look for it
+    /// is under the write the publish itself is: a handoff whose turn a newer
+    /// choice took — another handoff, a pick on the page, steering stopped —
+    /// stands down rather than replacing it, and says nothing over it.
+    async fn remote_start_at(&self, turn: i64, id: &str) -> Result<RemoteView, String> {
         let device = self.store.read().unwrap().devices.iter().find(|d| d.id == id).cloned().ok_or("Not paired")?;
         if device.kind == "tv" {
             return Err("A TV is steered from its phone".into());
@@ -2165,7 +2181,13 @@ impl LinkHub {
             repeat: 0,
             volume: None,
         };
-        *self.remote.write().unwrap() = Some(view);
+        {
+            let mut slot = self.remote.write().unwrap();
+            if self.steer_gen.load(Ordering::Relaxed) != turn {
+                return Err(SUPERSEDED.into());
+            }
+            *slot = Some(view);
+        }
         *self.followed.lock().unwrap() = None;
         self.poll_remote().await;
         self.changed();
@@ -2173,6 +2195,9 @@ impl LinkHub {
     }
 
     pub fn remote_stop(&self) {
+        // A steering choice ends here: a handoff still holding a turn stands
+        // down at its commit rather than publishing over the end of steering.
+        self.steer_gen.fetch_add(1, Ordering::Relaxed);
         *self.followed.lock().unwrap() = None;
         *self.remote.write().unwrap() = None;
         self.changed();
@@ -2357,6 +2382,15 @@ impl LinkHub {
     /// A queue picked here plays on the steered device instead, and a long one
     /// goes over as a window around the picked song.
     pub async fn remote_play(&self, target: (String, String), songs: Vec<Track>, index: usize, position: f64, mode: &str, title: Option<String>) -> Result<(), String> {
+        self.remote_send(target, songs, index, position, mode, title).await?;
+        self.poll_remote().await;
+        Ok(())
+    }
+
+    /// [`Self::remote_play`] without the view refresh: a handoff offers the
+    /// queue to the phone it names while the desktop still plays, so the call
+    /// must not touch whichever phone happens to be steered by then.
+    async fn remote_send(&self, target: (String, String), songs: Vec<Track>, index: usize, position: f64, mode: &str, title: Option<String>) -> Result<Value, String> {
         let playable: Vec<&Track> = songs.iter().collect();
         let (window, start) = if mode == "play" {
             let from = index.saturating_sub(50);
@@ -2375,16 +2409,16 @@ impl LinkHub {
         if let Some(t) = title {
             body["title"] = Value::String(t);
         }
-        self.remote_call_on(target.0, target.1, path, Some(body)).await?;
-        self.poll_remote().await;
-        Ok(())
+        self.remote_call_on(target.0, target.1, path, Some(body)).await
     }
 
     /// Moves what plays here onto a device from the same spot in the same song,
     /// and steers it from then on. The queue is offered before steering is
     /// published: a phone that refuses playback — or has gone — leaves the
     /// desktop playing exactly as it was, with the refusal said on the screen
-    /// and success said only once the phone has taken the songs.
+    /// and success said only once the phone has taken the songs. A pick made
+    /// while the offer is out stands: the handoff checks its turn at the
+    /// commit and stands down over a newer choice instead of replacing it.
     pub fn hand_over(self: &Arc<Self>, id: &str, songs: Vec<Track>, index: usize, position: f64) {
         let Some(runtime) = self.runtime.get().cloned() else { return };
         let Some(name) = self.store.read().unwrap().devices.iter().find(|d| d.id == id).map(|d| d.name.clone()) else { return };
@@ -2398,19 +2432,29 @@ impl LinkHub {
                 }
                 return;
             }
+            // This handoff takes the steering turn: anything that moves steering
+            // from here on — another handoff, a pick on the page, steering stopped
+            // — moves the number past it, and the handoff commits nothing over
+            // that choice once its own play has landed.
+            let turn = hub.steer_gen.fetch_add(1, Ordering::Relaxed) + 1;
             // The play goes out before steering is published, so a refusal lands
             // with the desktop untouched: its playback was never paused and its
-            // queue never set aside for a phone that wouldn't take them.
-            if let Err(message) = hub.remote_play((id.clone(), name.clone()), songs, index, position, "play", None).await {
+            // queue never set aside for a phone that wouldn't take them. The
+            // offer names the phone this handoff is for, never whichever is
+            // steered by the time it runs.
+            if let Err(message) = hub.remote_send((id.clone(), name.clone()), songs, index, position, "play", None).await {
                 hub.emit(LinkEvent::Toast { message });
                 return;
             }
-            // Accepted: the player shows the phone from here on.
-            if let Err(message) = hub.remote_start(&id).await {
-                hub.emit(LinkEvent::Toast { message });
-                return;
+            // Accepted: the player shows the phone from here on — but only the
+            // handoff still holding its turn publishes, and a newer choice
+            // made while the play was out is neither replaced nor announced
+            // over.
+            match hub.remote_start_at(turn, &id).await {
+                Err(message) if message == SUPERSEDED => {}
+                Err(message) => hub.emit(LinkEvent::Toast { message }),
+                Ok(_) => hub.emit(LinkEvent::Toast { message: format!("Playing on {name}.") }),
             }
-            hub.emit(LinkEvent::Toast { message: format!("Playing on {name}.") });
         });
     }
 
