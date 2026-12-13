@@ -64,7 +64,13 @@ impl App {
         }
         self.queue.tracks = remote.song.clone().into_iter().chain(remote.up_next.iter().map(|(_, s)| s.clone())).collect();
         self.queue.index = remote.song.is_some().then_some(0);
-        self.queue.repeat = if remote.repeat != 0 { Repeat::One } else { Repeat::Off };
+        self.queue.repeat = match remote.repeat {
+            // The phone's three modes, all of them this player has: 0 off, 1
+            // the one song, 2 the whole queue.
+            1 => Repeat::One,
+            2 => Repeat::All,
+            _ => Repeat::Off,
+        };
         if !changed {
             return;
         }

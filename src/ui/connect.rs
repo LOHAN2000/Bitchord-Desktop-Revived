@@ -395,10 +395,17 @@ fn control(app: &mut App, action: &str, position: Option<f64>, value: Option<ser
                 app.shuffle_toggle();
             }
         }
-        // The phone has a repeat for the whole queue too, which this player doesn't, so any repeat is the one song here.
+        // The phone's three repeat modes, all of them this player has: 0 off, 1
+        // the one song, 2 the whole queue.
         "repeat" => {
-            let want = value.as_ref().and_then(|v| v.as_i64()).map_or(app.queue.repeat == Repeat::Off, |mode| mode != 0);
-            app.queue.repeat = if want { Repeat::One } else { Repeat::Off };
+            app.queue.repeat = match value.as_ref().and_then(|v| v.as_i64()) {
+                Some(2) => Repeat::All,
+                Some(1) => Repeat::One,
+                Some(_) => Repeat::Off,
+                // A button with no say in it flips between off and the one song.
+                None if app.queue.repeat == Repeat::Off => Repeat::One,
+                None => Repeat::Off,
+            };
         }
         "volume" => {
             if let Some(level) = value.as_ref().and_then(|v| v.as_f64()).filter(|v| (0.0..=1.0).contains(v)) {
