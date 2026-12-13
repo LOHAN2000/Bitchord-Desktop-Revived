@@ -137,13 +137,14 @@ impl App {
     /// into the mirror on screen, which would only throw it away next frame.
     pub(super) fn steer_fill_page(&mut self, id: &str, load: u64, page: &[Track], more: bool) -> SteerPage {
         let Some(steer) = self.steer.as_mut() else { return SteerPage::None };
+        let mut to = SteerPage::None;
         if steer.queue.fill.as_ref().is_some_and(|f| f.id == id && f.load == load) {
             // Nothing drives the audio for the saved queue — it waits paused, so
             // the page only joins it, and its fill completes the same as it
             // would have.
             let playing_it = self.queue_source == Some(crate::model::Target::Playlist(id.to_owned()));
             steer.queue.fill_from(id, load, page.to_vec(), more, playing_it);
-            return SteerPage::Saved;
+            to = SteerPage::Saved;
         }
         if steer.remote_fill.as_ref().is_some_and(|f| f.id == id && f.load == load) {
             // The phone is on a playlist this screen is still loading: its pages
@@ -152,9 +153,12 @@ impl App {
             if !more {
                 steer.remote_fill = None;
             }
+            // Both fills can hold the same list — the desktop was loading it
+            // when the phone took it — so the saved queue's copy of the page
+            // doesn't keep it from the phone's.
             return SteerPage::Remote;
         }
-        SteerPage::None
+        to
     }
 
     /// A list picked here plays on the phone the player shows. A replacement
