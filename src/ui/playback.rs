@@ -300,6 +300,15 @@ impl App {
 
     /// `fill`: the queue is a playlist still coming in, and its other songs follow.
     pub(super) fn play_list_filling(&mut self, tracks: Vec<Track>, start: usize, fill: Option<QueueFill>) {
+        // Every list this player didn't pick itself — an opened episode, a link's
+        // playlist, an answer from the backend — lands here, so a phone showing
+        // takes the list here: the row picked goes over as picked, and the
+        // phone's own shuffle and explicit rules govern it.
+        if self.steered().is_some() {
+            let start = start.min(tracks.len().saturating_sub(1));
+            self.connect.link.remote_play_async(tracks, start, 0.0, "play");
+            return;
+        }
         // A song opened from a link, say: the next one that isn't explicit plays, if any.
         let hidden = tracks.get(start).is_some_and(|t| self.hide_explicit && t.explicit);
         // Shuffle stays on for the next list (#376), but not in someone else's party, whose
@@ -698,7 +707,9 @@ impl App {
         {
             return;
         }
-        if self.autoplay && !self.radio_pending && !self.jam.follows() && self.queue.fill.is_none() && self.queue.at_end() {
+        // While a phone shows, its own autoplay — a setting that follows to it
+        // — keeps its queue going, and the one here is its mirror, not one to grow.
+        if self.autoplay && !self.radio_pending && !self.jam.follows() && self.steered().is_none() && self.queue.fill.is_none() && self.queue.at_end() {
             let banned = &self.listening.banned;
             let radio_seed = |t: &&Track| !t.episode && !crate::local::is_local(&t.id);
             let seed = self

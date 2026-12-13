@@ -139,6 +139,13 @@ impl App {
         if shuffled {
             shuffle(&mut tracks);
         }
+        // A collection started while a phone shows plays there — the order it
+        // was asked for (shuffled or not) goes over as picked, and the phone's
+        // own rules govern what it hides.
+        if self.steered().is_some() {
+            self.connect.link.remote_play_async(tracks, 0, 0.0, "play");
+            return;
+        }
         let fill = self.receiving(&id).then(|| QueueFill { id: id.clone(), load: o.load, shuffled, ran_out: false });
         self.queue_source = Some(if o.c.is_album { Target::Album(id) } else { Target::Playlist(id) });
         self.play_list_filling(tracks, 0, fill);

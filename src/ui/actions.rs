@@ -96,6 +96,11 @@ impl App {
                 }
             }
             Action::Open(Target::Song(t)) | Action::Radio(t) if self.explicit_hidden(&t) => {}
+            // The player shows a phone: a picked song or a radio seed plays there,
+            // and its own autoplay — a setting that follows — lines up behind it.
+            Action::Open(Target::Song(t)) | Action::Radio(t) if self.steered().is_some() => {
+                self.connect.link.remote_play_async(vec![t], 0, 0.0, "play");
+            }
             // A suggestion is independent of the page behind it.
             Action::Open(Target::Song(t)) if t.episode => {
                 self.queue_source = None;
