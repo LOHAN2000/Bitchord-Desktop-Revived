@@ -445,8 +445,8 @@ pub struct ArtLinks {
 }
 
 impl ArtLinks {
-    fn link(&self, art_id: &str) -> String {
-        let path = format!("/art/{}", art_id);
+    fn link(&self, id: &str) -> String {
+        let path = format!("/art/{}", id);
         let signed = auth::signed_query(&self.device, &self.key, &path, now_ms() + auth::LINK_GOOD_FOR_MS);
         format!("{}{}?{}", self.base, path, signed)
     }
@@ -463,9 +463,11 @@ pub fn track_to_wire(track: &Track, art: Option<&ArtLinks>) -> Value {
         .or_else(|| track.thumbs.first())
         .map(|t| t.url.clone())
         .unwrap_or_default();
-    let thumbnail = if let Some(name) = thumb.strip_prefix(crate::local::COVER) {
-        // a local song's cover is a file here, so the phone gets a signed link to it
-        art.map(|a| Value::String(a.link(name))).unwrap_or(Value::Null)
+    let thumbnail = if thumb.starts_with(crate::local::COVER) {
+        // a local song's cover is a file here, so the phone gets a signed link
+        // to it; /art looks the song up by its id, so that's what the link
+        // carries — the cover's own file name would only miss
+        art.map(|a| Value::String(a.link(&track.id))).unwrap_or(Value::Null)
     } else if thumb.is_empty() {
         Value::Null
     } else {
