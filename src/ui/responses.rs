@@ -703,7 +703,7 @@ impl App {
                     // card and the source pill belong to the queue that was set
                     // aside, not to the phone's.
                     if self.steered().is_some() {
-                        self.play_remote(tracks, 0);
+                        self.play_remote(tracks, 0, None);
                     } else {
                         self.played_title = Some((target.clone(), title));
                         self.queue_source = Some(target);

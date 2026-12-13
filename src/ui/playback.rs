@@ -306,7 +306,7 @@ impl App {
         // phone's own shuffle and explicit rules govern it.
         if self.steered().is_some() {
             let start = start.min(tracks.len().saturating_sub(1));
-            self.play_remote(tracks, start);
+            self.play_remote(tracks, start, fill);
             return;
         }
         // A song opened from a link, say: the next one that isn't explicit plays, if any.

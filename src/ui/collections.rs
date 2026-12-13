@@ -139,15 +139,18 @@ impl App {
         if shuffled {
             shuffle(&mut tracks);
         }
+        // A playlist still coming in keeps its other songs following — onto the
+        // queue here, or over to the phone playing it as the pages land.
+        let fill = self.receiving(&id).then(|| QueueFill { id: id.clone(), load: o.load, shuffled, ran_out: false });
+        let is_album = o.c.is_album;
         // A collection started while a phone shows plays there — the order it
         // was asked for (shuffled or not) goes over as picked, and the phone's
         // own rules govern what it hides.
         if self.steered().is_some() {
-            self.play_remote(tracks, 0);
+            self.play_remote(tracks, 0, fill);
             return;
         }
-        let fill = self.receiving(&id).then(|| QueueFill { id: id.clone(), load: o.load, shuffled, ran_out: false });
-        self.queue_source = Some(if o.c.is_album { Target::Album(id) } else { Target::Playlist(id) });
+        self.queue_source = Some(if is_album { Target::Album(id) } else { Target::Playlist(id) });
         self.play_list_filling(tracks, 0, fill);
     }
 
@@ -235,10 +238,18 @@ impl App {
     fn fill_queue(&mut self, id: &str, load: u64, tracks: Vec<Track>, more: bool) {
         // While the player shows a phone, the queue on screen is its mirror: a
         // page goes where the fill it belongs to lives — the desktop queue set
-        // aside with steering — and never into the mirror, which the next frame
-        // would only throw away.
-        if self.steered().is_some() && self.steer_fill_page(id, load, &tracks, more) {
-            return;
+        // aside with steering, or over to the phone taking its playlist from
+        // this screen — and never into the mirror, which the next frame would
+        // only throw away.
+        if self.steered().is_some() {
+            match self.steer_fill_page(id, load, &tracks, more) {
+                super::steer::SteerPage::Saved => return,
+                super::steer::SteerPage::Remote => {
+                    self.connect.link.remote_play_async(tracks, 0, 0.0, "queue");
+                    return;
+                }
+                super::steer::SteerPage::None => {}
+            }
         }
         let playing_it = self.queue_source == Some(Target::Playlist(id.to_owned()));
         let saved = match &mut self.undo {

@@ -54,15 +54,22 @@ impl App {
             }
             Action::PlayFound(tracks) => {
                 if self.steered().is_some() {
-                    self.play_remote(tracks, 0);
+                    self.play_remote(tracks, 0, None);
                     return;
                 }
                 self.queue_source = None;
                 self.play_list(tracks, 0);
             }
             Action::Play(tracks, i) => {
+                // All of a playlist that's still coming in, in order or shuffled:
+                // the rest follows — here, or onto the phone as it lands.
+                let fill = self.page_list().filter(|id| self.receiving(id)).and_then(|id| {
+                    let o = self.opened(id)?;
+                    let shuffled = playlist_fill_order(&o.c.tracks, &tracks)?;
+                    Some(QueueFill { id: id.to_owned(), load: o.load, shuffled, ran_out: false })
+                });
                 if self.steered().is_some() {
-                    self.play_remote(tracks, i);
+                    self.play_remote(tracks, i, fill);
                     return;
                 }
                 // Play buttons and rows live on the page they play from.
@@ -74,12 +81,6 @@ impl App {
                     Page::Artist(id) => Some(Target::Artist(id.clone())),
                     _ => None,
                 };
-                // All of a playlist that's still coming in, in order or shuffled: the rest follows.
-                let fill = self.page_list().filter(|id| self.receiving(id)).and_then(|id| {
-                    let o = self.opened(id)?;
-                    let shuffled = playlist_fill_order(&o.c.tracks, &tracks)?;
-                    Some(QueueFill { id: id.to_owned(), load: o.load, shuffled, ran_out: false })
-                });
                 self.play_list_filling(tracks, i, fill);
             }
             Action::TogglePlay => self.toggle(),
@@ -99,7 +100,7 @@ impl App {
             // The player shows a phone: a picked song or a radio seed plays there,
             // and its own autoplay — a setting that follows — lines up behind it.
             Action::Open(Target::Song(t)) | Action::Radio(t) if self.steered().is_some() => {
-                self.play_remote(vec![t], 0);
+                self.play_remote(vec![t], 0, None);
             }
             // A suggestion is independent of the page behind it.
             Action::Open(Target::Song(t)) if t.episode => {

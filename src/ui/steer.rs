@@ -2,7 +2,7 @@
 //! queue, and every control goes to the phone; this computer's own queue waits
 //! aside until it stops (Mochy Link).
 
-use super::queue::Queue;
+use super::queue::{Queue, QueueFill};
 use super::{App, Repeat};
 use crate::mochy_link::RemoteView;
 use crate::model::Track;
@@ -14,6 +14,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// steering ends.
 pub(crate) struct Steer {
     queue: Queue,
+    /// A playlist this screen started on the phone that's still loading here:
+    /// its later pages follow over while that playlist stays the one playing
+    /// there, and a different list starting on the phone retires it.
+    remote_fill: Option<QueueFill>,
+}
+
+/// Where a playlist's next page goes while the player shows a phone.
+pub(super) enum SteerPage {
+    /// Onto the desktop queue set aside with steering.
+    Saved,
+    /// Over to the phone, still taking a playlist from this screen.
+    Remote,
+    /// Neither of this player's queues, and the mirror would throw it away.
+    None,
 }
 
 impl App {
@@ -69,7 +83,7 @@ impl App {
         // here the same either way.
         let mut mirror = Queue::new(self.queue.repeat);
         mirror.hide_explicit = self.queue.hide_explicit;
-        self.steer = Some(Steer { queue: std::mem::replace(&mut self.queue, mirror) });
+        self.steer = Some(Steer { queue: std::mem::replace(&mut self.queue, mirror), remote_fill: None });
         self.connect.link.remote_watch(true);
         self.drop_pending_play();
     }
@@ -117,29 +131,42 @@ impl App {
         }
     }
 
-    /// The next page of a playlist while the player shows a phone: taken by the
+    /// The next page of a playlist while the player shows a phone: onto the
     /// desktop queue set aside with steering when that's what it was filling
-    /// from, so it finishes coming in and plays on whole when steering ends.
-    /// False when the page belongs to no queue of this player's, and the
-    /// mirror on screen would only throw it away next frame.
-    pub(super) fn steer_fill_page(&mut self, id: &str, load: u64, page: &[Track], more: bool) -> bool {
-        let Some(steer) = self.steer.as_mut() else { return false };
-        if !steer.queue.fill.as_ref().is_some_and(|f| f.id == id && f.load == load) {
-            return false;
+    /// from, or over to a phone still taking a playlist from this screen. Never
+    /// into the mirror on screen, which would only throw it away next frame.
+    pub(super) fn steer_fill_page(&mut self, id: &str, load: u64, page: &[Track], more: bool) -> SteerPage {
+        let Some(steer) = self.steer.as_mut() else { return SteerPage::None };
+        if steer.queue.fill.as_ref().is_some_and(|f| f.id == id && f.load == load) {
+            // Nothing drives the audio for the saved queue — it waits paused, so
+            // the page only joins it, and its fill completes the same as it
+            // would have.
+            let playing_it = self.queue_source == Some(crate::model::Target::Playlist(id.to_owned()));
+            steer.queue.fill_from(id, load, page.to_vec(), more, playing_it);
+            return SteerPage::Saved;
         }
-        // Nothing drives the audio for the saved queue — it waits paused, so the
-        // page only joins it, and its fill completes the same as it would have.
-        let playing_it = self.queue_source == Some(crate::model::Target::Playlist(id.to_owned()));
-        steer.queue.fill_from(id, load, page.to_vec(), more, playing_it);
-        true
+        if steer.remote_fill.as_ref().is_some_and(|f| f.id == id && f.load == load) {
+            // The phone is on a playlist this screen is still loading: its pages
+            // follow over, until the last of them has landed and nothing more
+            // will come for it.
+            if !more {
+                steer.remote_fill = None;
+            }
+            return SteerPage::Remote;
+        }
+        SteerPage::None
     }
 
     /// A list picked here plays on the phone the player shows. A replacement
     /// play: whatever was still about to play here is dropped, so a collection
     /// that finishes loading later can't supersede the pick the phone already
-    /// took.
-    pub(super) fn play_remote(&mut self, tracks: Vec<Track>, index: usize) {
+    /// took. `fill`: a playlist still coming in, whose later pages follow over
+    /// while it stays the one playing there — a later pick retires it.
+    pub(super) fn play_remote(&mut self, tracks: Vec<Track>, index: usize, fill: Option<QueueFill>) {
         self.drop_pending_play();
+        if let Some(steer) = self.steer.as_mut() {
+            steer.remote_fill = fill;
+        }
         self.connect.link.remote_play_async(tracks, index, 0.0, "play");
     }
 
