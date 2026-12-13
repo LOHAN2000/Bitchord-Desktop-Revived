@@ -1831,7 +1831,12 @@ impl LinkHub {
         }
         let result = self.sync_inner(id).await;
         self.syncing.lock().unwrap().remove(id);
-        if let Some(rev) = self.live_device(id).and_then(|l| l.rev) {
+        // Only a sync that went through counts as having taken the device's
+        // revision: a failed one that marked it would owe the change forever,
+        // its next hello reading as already synced.
+        if result.is_ok()
+            && let Some(rev) = self.live_device(id).and_then(|l| l.rev)
+        {
             self.synced_rev.write().unwrap().insert(id.to_string(), rev);
         }
         match &result {
@@ -1893,7 +1898,7 @@ impl LinkHub {
             }
         }
 
-        self.pull_files(id, &base, &live.key).await;
+        self.pull_files(id, &base, &live.key).await?;
         self.with_device(id, |d| d.last_sync_at = now_ms());
         Ok(summary.join(", "))
     }
@@ -1910,11 +1915,18 @@ impl LinkHub {
 
     /// The song files the device can hand over, named from the phone's own say
     /// of them, kept for the devices page's count and to know which queued songs
-    /// only live there.
-    async fn pull_files(&self, id: &str, base: &str, key: &str) {
-        let Ok(call) = self.signed(&self.client, format!("{}/files", base), (id, key), None) else { return };
-        let Ok(r) = call.send().await else { return };
-        let Ok(list) = r.json::<Vec<Value>>().await else { return };
+    /// only live there. A read that didn't come back whole keeps the last list it
+    /// did give and says so, so the sync it belongs to doesn't count as done.
+    async fn pull_files(&self, id: &str, base: &str, key: &str) -> Result<(), String> {
+        let r = self
+            .signed(&self.client, format!("{}/files", base), (id, key), None)?
+            .send()
+            .await
+            .map_err(|_| "couldn't reach the device for its files".to_string())?;
+        let list = r
+            .json::<Vec<Value>>()
+            .await
+            .map_err(|_| "the device's file list didn't read".to_string())?;
         let mut files = Vec::new();
         for f in list {
             let Some(fid) = f.get("id").and_then(|v| v.as_str()).map(str::to_string) else { continue };
