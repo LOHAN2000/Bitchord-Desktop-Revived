@@ -300,6 +300,10 @@ pub struct LinkHub {
     live: RwLock<HashMap<String, LiveDevice>>,
     server: Mutex<Option<http::Server>>,
     pairing: Mutex<Option<Pairing>>,
+    /// Names each opening of the pairing page: close_pairing moves it on, so work a
+    /// closed opening started (a door still binding, an advert, a gateway probe) is
+    /// stale when it lands and must not install anything.
+    pairing_gen: AtomicI64,
     mdns: Mdns,
     mirror: RwLock<(PlayerMirror, i64)>,
     window_open: AtomicBool,
@@ -541,6 +545,7 @@ impl LinkHub {
             live: RwLock::new(HashMap::new()),
             server: Mutex::new(None),
             pairing: Mutex::new(None),
+            pairing_gen: AtomicI64::new(0),
             mdns: Mdns::new(),
             mirror: RwLock::new((PlayerMirror::default(), 0)),
             window_open: AtomicBool::new(false),
@@ -1330,15 +1335,19 @@ impl LinkHub {
     /// thread; the page reads the code out of the state as soon as it's up.
     pub fn open_pairing(self: &Arc<Self>) {
         let Some(runtime) = self.runtime.get().cloned() else { return };
+        // The opening is named by this number: closing the page moves the number on,
+        // and the door this opening is still binding can be told it came too late.
+        let session = self.pairing_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let hub = self.clone();
         runtime.spawn(async move {
-            hub.open_pairing_inner().await;
+            hub.open_pairing_inner(session).await;
         });
     }
 
-    async fn open_pairing_inner(self: &Arc<Self>) {
-        let open = self.pairing.lock().unwrap().is_some();
-        if !open {
+    async fn open_pairing_inner(self: &Arc<Self>, session: i64) {
+        // A still-current opening, none once the page closed on it.
+        let open = |hub: &Self| hub.pairing_gen.load(Ordering::Relaxed) == session;
+        if open(self) && self.pairing.lock().unwrap().is_none() {
             let hub = self.clone();
             let handler: http::Handler = Arc::new(move |req| {
                 let hub = hub.clone();
@@ -1346,6 +1355,11 @@ impl LinkHub {
             });
             // A busy pairing port falls to any port, since the phone finds it by the address it was told.
             if let Ok(server) = http::Server::start(PAIR_PORT, handler).await {
+                // The page can close while the door binds: a listener from a closed
+                // opening would wait for someone who has already left the screen.
+                if !open(self) {
+                    return;
+                }
                 let port = server.port;
                 let name = self.name();
                 let addrs = lan_ipv4_addrs();
@@ -1364,7 +1378,9 @@ impl LinkHub {
                     // gateway is asked directly for a peer until pairing closes.
                     let hub = self.clone();
                     tokio::spawn(async move {
-                        while hub.pairing.lock().unwrap().is_some() {
+                        // Only while this opening is the current one: a close in between
+                        // ends the probe rather than letting it speak for a shut page.
+                        while hub.pairing_gen.load(Ordering::Relaxed) == session && hub.pairing.lock().unwrap().is_some() {
                             let found = match gateway_address() {
                                 Some(gw) => hub.peer_at(&format!("{gw}:{}", PAIR_PORT)).await.ok().filter(|p| !p.id.is_empty() && p.id != hub.me),
                                 None => None,
@@ -1391,6 +1407,9 @@ impl LinkHub {
     }
 
     pub fn close_pairing(&self) {
+        // Any opening still in flight is named by the number this moves past, so
+        // a door that hasn't bound yet never comes up behind the closed page.
+        self.pairing_gen.fetch_add(1, Ordering::Relaxed);
         let had = self.pairing.lock().unwrap().take().is_some();
         *self.gateway_peer.write().unwrap() = None;
         self.mdns.withdraw(PAIR_SERVICE);
