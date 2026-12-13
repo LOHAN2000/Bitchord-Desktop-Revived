@@ -1508,7 +1508,11 @@ impl LinkHub {
                         };
                         let changed = {
                             let mut cur = hub.gateway_peer.write().unwrap();
-                            let diff = cur.as_ref().map(|p| (&p.id, &p.host, p.port)) != found.as_ref().map(|p| (&p.id, &p.host, p.port));
+                            // The session is checked under the lock that clears the
+                            // peer on close, so a probe that outlived its page
+                            // can't put one back into the emptied slot.
+                            let still_open = hub.pairing_gen.load(Ordering::Relaxed) == session;
+                            let diff = still_open && cur.as_ref().map(|p| (&p.id, &p.host, p.port)) != found.as_ref().map(|p| (&p.id, &p.host, p.port));
                             if diff {
                                 *cur = found;
                             }
