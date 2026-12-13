@@ -551,7 +551,7 @@ impl App {
     }
 
     /// The player has already run dry; Stop would also reset the position to 0:00.
-    fn hold_interrupted_track(&mut self, at: Duration) {
+    pub(super) fn hold_interrupted_track(&mut self, at: Duration) {
         self.audio.status.position_ms.store(at.as_millis() as u64, Ordering::Relaxed);
         self.resume_at = Some(at);
         self.buffering = false;

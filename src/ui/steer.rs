@@ -5,6 +5,7 @@
 use super::{App, Repeat};
 use crate::mochy_link::RemoteView;
 use crate::model::Track;
+use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// This computer's own queue, set aside while the player shows the phone's.
@@ -44,6 +45,21 @@ impl App {
     fn steer_begin(&mut self) {
         if self.playing() {
             self.audio.send(crate::audio::AudioCmd::Pause);
+        }
+        // A song still buffering is retired rather than paused: a pause doesn't
+        // reach it, and its decoder would start the desktop's speaker from under
+        // the phone once it loaded. Its generation is invalidated, the place it
+        // had got to waits in the resume, and nothing sounds until steering ends.
+        if self.buffering {
+            let at = self.audio.status.position();
+            let keep_version = self.playing_as().is_some();
+            self.generation = self.alloc_generation();
+            if let Some(version) = self.playing_as.as_mut().filter(|_| keep_version) {
+                version.generation = self.generation;
+            }
+            self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
+            self.audio.send(crate::audio::AudioCmd::Stop);
+            self.hold_interrupted_track(at);
         }
         // A handoff half-done keeps the outgoing song on the player; the phone's
         // song shows from here on, so the hold can't outlive the queue it held.
