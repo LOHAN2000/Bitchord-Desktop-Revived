@@ -257,7 +257,7 @@ mod file {
         // or half file, which loads as signed out.
         let path = path(key, dir);
         let tmp = path.with_extension("secret.tmp");
-        let _one = one_at_a_time();
+        let _one = one_at_a_time(dir)?;
         let saved = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -276,7 +276,12 @@ mod file {
     }
 
     pub fn delete(key: &str, dir: &Path) -> anyhow::Result<()> {
-        let _one = one_at_a_time();
+        // No folder: no secret in it to delete (opening it for the lock is how that shows).
+        let _one = match one_at_a_time(dir) {
+            Ok(one) => one,
+            Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => return Ok(()),
+            Err(e) => return Err(e),
+        };
         // And one a crash left half saved beside it. Both go, whichever fails.
         let gone = |p: PathBuf| match std::fs::remove_file(p) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
@@ -287,11 +292,47 @@ mod file {
         Ok(file.and(half)?)
     }
 
-    /// One save or delete at a time: two saves would write the same file beside it,
-    /// and a delete could take it from under a save.
-    fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    /// One save or delete at a time, in this process and across processes: the mutex
+    /// serializes threads, and the folder lock (`flock_dir`) the processes. Two saves
+    /// would write the same companion file beside the secret, and interleaved the
+    /// first rename takes it and the second's rename finds nothing (`ENOENT`) — a
+    /// failed save although its write landed; a delete could likewise take the
+    /// companion from under a save. Two BitChord processes can both be alive (the
+    /// single-instance takeover gives up and lets the second start), so the mutex
+    /// alone doesn't cover it.
+    fn one_at_a_time(dir: &Path) -> anyhow::Result<OneAtATime> {
         static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        let one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(OneAtATime { _one: one, _folder: flock_dir(dir)? })
+    }
+
+    struct OneAtATime {
+        _one: std::sync::MutexGuard<'static, ()>,
+        _folder: FolderLock,
+    }
+
+    /// The data folder, flocked for the duration of a save or delete. Flocking the
+    /// folder itself needs no lock file left among the secrets, and the lock dies
+    /// with the fd — process exit included, so a crash mid-save can't leave the
+    /// next launch locked out.
+    pub(super) fn flock_dir(dir: &Path) -> anyhow::Result<FolderLock> {
+        use std::os::unix::io::AsRawFd;
+        let dir = std::fs::File::open(dir)?;
+        loop {
+            // SAFETY: `dir` owns the fd for the whole call, and flock only reads it.
+            if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                return Ok(FolderLock { _file: dir });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err.into());
+            }
+        }
+    }
+
+    /// The flocked folder: dropping it closes the fd, which releases the lock.
+    pub(super) struct FolderLock {
+        _file: std::fs::File,
     }
 }
 
@@ -477,6 +518,29 @@ mod unix_tests {
         super::file::delete("test", &dir).unwrap();
         assert!(super::file::get("test", &dir).unwrap().is_none());
         assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "the half-saved file is left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A second holder of the folder lock waits for the first: per open file
+    /// description, so it stands in for another BitChord process saving at the same
+    /// moment, which must not rename the same companion file out from under the first.
+    #[test]
+    fn the_folder_lock_waits_for_the_holder() {
+        use std::sync::mpsc;
+        let dir = std::env::temp_dir().join(format!("bitchord-vault-lock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let held = super::file::flock_dir(&dir).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let waiting_dir = dir.clone();
+        let waiter = std::thread::spawn(move || {
+            let _lock = super::file::flock_dir(&waiting_dir).unwrap();
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "second lock taken while the first was held");
+        drop(held);
+        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("second lock never taken");
+        waiter.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
