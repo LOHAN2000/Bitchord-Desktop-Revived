@@ -1434,7 +1434,12 @@ impl LinkHub {
             store.devices.retain(|d| d.id != id);
             store.files.remove(id);
         }
-        self.save_quietly();
+        // Said on the screen when it doesn't go: the removal is in memory
+        // either way — the phone has already forgotten this computer — and the
+        // next write that lands takes it out for good, but one that hasn't
+        // landed yet is lost with the run and the page shouldn't read as
+        // confirming it.
+        self.saved_or_say();
         if self.remote.read().unwrap().as_ref().is_some_and(|r| r.id == id) {
             self.remote_stop();
         }
