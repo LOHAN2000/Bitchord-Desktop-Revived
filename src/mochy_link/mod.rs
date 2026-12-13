@@ -1961,8 +1961,15 @@ impl LinkHub {
         let since = now_ms() - device.last_sync_at;
         let lib_changed = {
             let library = self.library.read().unwrap();
-            let mark = library.iter().map(|t| t.id.as_str()).collect::<Vec<_>>().join(",");
-            self.pushed.read().unwrap().get(id).map(|p| p.join(",") != mark).unwrap_or(true)
+            let pushed = self.pushed.read().unwrap();
+            // Compared as what's in them, not as a joined line: the phone takes
+            // the list in whatever order this side sends it, so a same set in a
+            // different order is not a change worth fetching /files for.
+            let mut now: Vec<&str> = library.iter().map(|t| t.id.as_str()).collect();
+            now.sort_unstable();
+            let mut taken: Vec<&str> = pushed.get(id).map(|p| p.iter().map(String::as_str).collect()).unwrap_or_default();
+            taken.sort_unstable();
+            taken != now
         };
         let rev_changed = {
             let marks = self.synced_rev.read().unwrap();
@@ -2020,25 +2027,19 @@ impl LinkHub {
         let mut summary = Vec::new();
 
         if device.mirror_library {
-            // The liked set this device already took, so only what changed goes again.
-            let (added, unliked, taken) = {
-                let library: Vec<String> = self.library.read().unwrap().iter().map(|t| t.id.clone()).collect();
-                let known: HashSet<String> = library.iter().cloned().collect();
+            // One read of the library makes the diff, the rows and the
+            // acknowledgment: a like taken out while a two-read version built
+            // them was in neither, yet still counted as delivered.
+            let (rows, unliked, taken) = {
+                let library: Vec<Track> = self.library.read().unwrap().clone();
+                let known: HashSet<String> = library.iter().map(|t| t.id.clone()).collect();
                 let previous: HashSet<String> = self.pushed.read().unwrap().get(id).cloned().unwrap_or_default().into_iter().collect();
-                let added = library
-                    .iter()
-                    .filter(|song| !previous.contains(*song))
-                    .cloned()
-                    .collect::<Vec<String>>();
-                let unliked = previous.difference(&known).cloned().collect::<Vec<String>>();
-                (added, unliked, previous)
+                let added: HashSet<String> = library.iter().map(|t| t.id.clone()).filter(|song| !previous.contains(song)).collect();
+                let unliked: Vec<String> = previous.difference(&known).cloned().collect();
+                let rows: Vec<Track> = library.into_iter().filter(|t| added.contains(&t.id)).collect();
+                (rows, unliked, previous)
             };
-            if !added.is_empty() || !unliked.is_empty() {
-                let library = self.library.read().unwrap().clone();
-                let rows: Vec<Track> = library
-                    .into_iter()
-                    .filter(|t| added.contains(&t.id))
-                    .collect();
+            if !rows.is_empty() || !unliked.is_empty() {
                 let body = changes_body(&rows, &unliked);
                 let Ok(call) = self.signed(&self.client, format!("{}/changes", base), (&live.id, &live.key), Some(&body)) else {
                     return Err(format!("Couldn't send likes to {}", device.name));
@@ -2046,16 +2047,19 @@ impl LinkHub {
                 let sent = call.send().await;
                 match sent {
                     Ok(r) if r.status().is_success() => {
-                        summary.push(format!("sent {} likes", added.len()));
-                        // The acknowledgment is the payload the phone took, added to
-                        // the last one: a like made while the call was out wasn't in
-                        // it, so it stays owed to the next sync rather than counting
-                        // as delivered. The unlikes leave the record the same way.
+                        // The acknowledgment is the payload the phone took, added
+                        // to the last one: the rows are what went, and a like
+                        // made while the call was out wasn't in them, so it
+                        // stays owed to the next sync. The unlikes leave the
+                        // record the same way.
                         let mut taken = taken;
-                        taken.extend(added.iter().cloned());
+                        for row in &rows {
+                            taken.insert(row.id.clone());
+                        }
                         for gone in &unliked {
                             taken.remove(gone);
                         }
+                        summary.push(format!("sent {} likes", rows.len()));
                         self.pushed.write().unwrap().insert(id.to_string(), taken.into_iter().collect());
                     }
                     // Mirroring is off over there: nothing was applied, so the likes
