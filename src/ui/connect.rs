@@ -274,7 +274,13 @@ fn tick_link(app: &mut App) {
         up_next: app.queue.index.map(|i| app.queue.tracks.iter().skip(i + 1).take(15).cloned().collect()).unwrap_or_default(),
         liked: shown.as_ref().map(|t| app.liked.contains(&t.id)).unwrap_or(false),
         shuffle: app.queue.shuffled(),
-        repeat: app.queue.repeat != Repeat::Off,
+        // The wire's three modes, carried whole: the phone that set repeat-all
+        // hears 2 back, not a 1 that would tell it the one song is repeating.
+        repeat: match app.queue.repeat {
+            Repeat::Off => 0,
+            Repeat::One => 1,
+            Repeat::All => 2,
+        },
         volume: app.audio.volume(),
     };
     app.connect.link.update_player(mirror);

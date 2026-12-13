@@ -237,7 +237,10 @@ pub struct PlayerMirror {
     pub up_next: Vec<Track>,
     pub liked: bool,
     pub shuffle: bool,
-    pub repeat: bool,
+    /// The repeat mode as the wire says it: 0 off, 1 the one song, 2 the whole
+    /// queue — carried through whole, not folded into a switch, so the phone
+    /// hears back the mode it set.
+    pub repeat: i64,
     /// This computer's own volume, 0 to 1, so a steering phone's slider starts where it really is.
     pub volume: f32,
 }
@@ -876,7 +879,7 @@ impl LinkHub {
             "upNext": up_next,
             "liked": mirror.liked,
             "shuffle": mirror.shuffle,
-            "repeat": if mirror.repeat { 1 } else { 0 },
+            "repeat": mirror.repeat,
             "volume": mirror.volume,
             "style": "FLAGSHIP",
             "styles": [],
