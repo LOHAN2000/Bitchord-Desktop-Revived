@@ -40,6 +40,12 @@ const MIN_SYNC_GAP_MS: i64 = 90_000;
 // And at least this often while both are around.
 const AUTO_SYNC_GAP_MS: i64 = 15 * 60_000;
 const CONTROLLER_QUIET_MS: i64 = 12_000;
+// After a /settings call that didn't land, it isn't asked for again for this
+// long: a phone with no /settings of its own (an older one) isn't worth asking
+// every poll that follows, and one that was only unreachable keeps the set
+// owed but is asked again sooner.
+const SETTINGS_UNHEARD_MS: i64 = 10 * 60_000;
+const SETTINGS_UNREACHED_MS: i64 = 30_000;
 // A device too old to say why it refused a call is only taken as unlinked after
 // this many refusals over this long.
 const OLD_STRIKES: u32 = 3;
@@ -328,6 +334,10 @@ pub struct LinkHub {
     controller: RwLock<Option<(String, i64)>>,
     /// The steered device and the settings of this computer it last took, so only changes go after the first time.
     followed: Mutex<Option<(String, Map<String, Value>)>>,
+    /// When /settings may be asked of the steered phone again: a phone that
+    /// turned a set away or couldn't be reached keeps the set owed, but not so
+    /// owed that every answered poll asks for it again.
+    settings_quiet_until: Mutex<i64>,
     verifier: Mutex<auth::Verifier>,
     /// How far each device's clock runs ahead of this one's, learned when it turned a call away for the time.
     skews: Mutex<HashMap<String, i64>>,
@@ -569,6 +579,7 @@ impl LinkHub {
             revision: AtomicI64::new(now_ms()),
             controller: RwLock::new(None),
             followed: Mutex::new(None),
+            settings_quiet_until: Mutex::new(0),
             verifier: Mutex::new(auth::Verifier::default()),
             skews: Mutex::new(HashMap::new()),
             strikes: Mutex::new(HashMap::new()),
@@ -2292,6 +2303,11 @@ impl LinkHub {
     /// first time and then only what changed since it last took them.
     pub async fn follow_settings(&self) {
         let Some(target) = self.remote.read().unwrap().as_ref().filter(|r| r.reachable).map(|r| r.id.clone()) else { return };
+        // A failed ask is given its quiet moment, so a phone that can't take
+        // the set isn't asked for it on every answered poll that follows.
+        if now_ms() < *self.settings_quiet_until.lock().unwrap() {
+            return;
+        }
         let now = follow::values(&self.settings.read().unwrap());
         // What changed is worked out under the lock, which is let go before the call goes out.
         let send = match self.followed.lock().unwrap().as_ref().filter(|(id, _)| *id == target) {
@@ -2305,10 +2321,19 @@ impl LinkHub {
             // A call that couldn't be signed never left: the settings stay owed,
             // so a later poll that can sign takes them.
             Err(e) if e == SIGNING_FAILED => {}
-            // Noted even when the phone turned the set away, or an older phone
-            // that can't take one would be asked every second, and coming back
-            // sends it all again.
-            _ => *self.followed.lock().unwrap() = Some((target, now)),
+            // Taken: the phone's own set is recorded, so only what changes
+            // after this goes again — and the quiet moment, if one was set, is
+            // over: the phone takes them after all.
+            Ok(_) => {
+                *self.settings_quiet_until.lock().unwrap() = 0;
+                *self.followed.lock().unwrap() = Some((target, now));
+            }
+            // A phone with no /settings of its own (an older one) is asked
+            // again only once in a while — an update may teach it — and one
+            // that couldn't be reached keeps the set owed and is asked again
+            // sooner.
+            Err(e) if e.ends_with("(404)") => *self.settings_quiet_until.lock().unwrap() = now_ms() + SETTINGS_UNHEARD_MS,
+            Err(_) => *self.settings_quiet_until.lock().unwrap() = now_ms() + SETTINGS_UNREACHED_MS,
         }
     }
 
