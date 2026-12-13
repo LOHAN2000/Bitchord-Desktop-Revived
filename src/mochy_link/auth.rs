@@ -159,14 +159,19 @@ impl Verifier {
         let now = now_ms();
         // A nonce guards its request's whole accepted window, so entries leave
         // only once no call carrying their time can pass the clock any more:
-        // forgetting one earlier would open the door to a copy of it.
-        while self.order.front().is_some_and(|(_, at)| now.saturating_sub(*at) > WINDOW_MS) {
-            if let Some((old, _)) = self.order.pop_front() {
-                self.seen.remove(&old);
+        // forgetting one earlier would open the door to a copy of it. The
+        // sweep runs over the whole queue, not just its front — a call whose
+        // time runs ahead of this clock can sit at the front while the ones
+        // behind it expire, so the front alone never says what is still live.
+        let mut keep = VecDeque::with_capacity(self.order.len());
+        while let Some((nonce, at)) = self.order.pop_front() {
+            if now.abs_diff(at) > WINDOW_MS.unsigned_abs() {
+                self.seen.remove(&nonce);
             } else {
-                break;
+                keep.push_back((nonce, at));
             }
         }
+        self.order = keep;
         if self.order.len() >= SEEN_KEPT {
             // A cache full of entries still inside their windows turns the new
             // call away rather than evict one to make room — and the entry is
