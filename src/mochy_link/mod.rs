@@ -852,10 +852,14 @@ impl LinkHub {
         *self.mirror.write().unwrap() = (mirror, now_ms());
     }
 
-    /// The settings that follow onto whatever this computer steers, pushed by the
-    /// app whenever its own settings change.
-    pub fn update_settings(&self, settings: follow::FollowSettings) {
-        *self.settings.write().unwrap() = settings;
+    /// The settings that follow onto whatever this computer steers, as the
+    /// app's changes arrive: a whole snapshot from a frame that hasn't seen a
+    /// phone's patch yet would write the old value of a key back over it, so
+    /// only what moved since the last push goes. Keys this app doesn't have
+    /// are let go, the same way a phone's extras are.
+    pub fn update_settings_changed(&self, changed: &Map<String, Value>) {
+        let mut settings = self.settings.write().unwrap();
+        follow::apply(&mut settings, changed);
     }
 
     /// Who is signed in here (the phone shows it beside this computer's name); none

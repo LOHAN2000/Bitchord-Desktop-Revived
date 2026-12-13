@@ -44,6 +44,9 @@ pub struct ConnectUi {
     sub: DevicesSub,
     device_name_draft: String,
     device_name_synced: bool,
+    /// The settings as they last went to the link, so only what moved since
+    /// goes again.
+    settings_pushed: Option<FollowSettings>,
     peer_codes: std::collections::HashMap<String, String>,
     show_address_form: bool,
     manual_addr: String,
@@ -86,6 +89,7 @@ impl ConnectUi {
             sub: DevicesSub::Main,
             device_name_draft: String::new(),
             device_name_synced: false,
+            settings_pushed: None,
             peer_codes: std::collections::HashMap::new(),
             show_address_form: false,
             manual_addr: String::new(),
@@ -246,6 +250,10 @@ fn tick_link(app: &mut App) {
                 app.backend.set_high_quality(settings.high_quality);
                 app.hide_explicit = settings.hide_explicit;
                 app.set_hide_explicit();
+                // The hub's settings are what this frame's own push measures
+                // from now, or a patch here would echo the phone's own set back
+                // to it.
+                app.connect.settings_pushed = Some(settings);
             }
             LinkEvent::Paired { name } => app.connect.on_paired(name),
             LinkEvent::Toast { message } => app.toast(message),
@@ -300,14 +308,25 @@ fn tick_link(app: &mut App) {
     };
     app.connect.link.update_player(mirror);
 
-    // The settings that follow onto whatever this computer steers.
-    app.connect.link.update_settings(FollowSettings {
+    // The settings that follow onto whatever this computer steers, as the
+    // changes they are: a whole snapshot from a frame that hasn't seen a
+    // phone's patch yet would write the old value of a key back over it on
+    // the way in, so only what moved since the last push goes.
+    let now = FollowSettings {
         normalize: app.normalize != crate::audio::Normalize::Off,
         skip_silence: app.skip_silence,
         autoplay: app.autoplay,
         high_quality: app.high_quality,
         hide_explicit: app.hide_explicit,
-    });
+    };
+    let changed = match &app.connect.settings_pushed {
+        Some(before) => mochy_link::follow::changed(&mochy_link::follow::values(&now), &mochy_link::follow::values(before)),
+        None => mochy_link::follow::values(&now),
+    };
+    if !changed.is_empty() {
+        app.connect.settings_pushed = Some(now);
+        app.connect.link.update_settings_changed(&changed);
+    }
 
     // The liked library a mirroring phone takes at each sync, pushed again when it changes.
     let liked: Vec<Track> = app
