@@ -306,11 +306,23 @@ fn tick_link(app: &mut App) {
 /// A Mochy phone steered this computer: run what it asked for.
 fn apply_link_command(app: &mut App, cmd: LinkCommand) {
     match cmd {
-        LinkCommand::Play { songs, index, position, from } => {
+        LinkCommand::Play { mut songs, index, position, from } => {
             if app.jam.locked() || songs.is_empty() {
                 return;
             }
-            let safe_index = index.min(songs.len().saturating_sub(1));
+            let mut safe_index = index.min(songs.len().saturating_sub(1));
+            // The phone's selection is new here, so the explicit filter takes it the
+            // way the Android companion's LoadQueue does — the row it picked isn't
+            // playing here to be exempted, and an all-explicit selection is refused
+            // rather than emptied — with the same index shift.
+            if app.queue.hide_explicit {
+                safe_index = songs.iter().take(safe_index).filter(|t| !t.explicit).count();
+                songs.retain(|t| !t.explicit);
+                if songs.is_empty() {
+                    return;
+                }
+                safe_index = safe_index.min(songs.len() - 1);
+            }
             app.drop_pending_play();
             app.queue.adopt(songs, safe_index, None);
             app.play_current_at(Duration::from_secs_f64(position.max(0.0)), true);
