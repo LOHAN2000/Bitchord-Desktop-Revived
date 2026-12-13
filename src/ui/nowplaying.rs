@@ -1154,7 +1154,13 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     }
     // The star: a 30 px disc that washes under the pointer and fills in the accent
     // once liked. The ⋯ menu sits at the line's end, as on music.youtube.com.
-    let liked = app.song_is_liked(&heard.id);
+    let steer = app.steered();
+    // A phone's song is liked on the phone, so its star reads the state the
+    // phone reported — not this computer's ratings for the same song.
+    let liked = steer
+        .as_ref()
+        .filter(|r| r.song.as_ref().is_some_and(|s| s.id == heard.id))
+        .map_or_else(|| app.song_is_liked(&heard.id), |r| r.liked);
     let star = Rect::from_center_size(pos2(art.right() - 55.0, info_y + 14.0), Vec2::splat(30.0));
     let sr = ui.interact(star, ui.scope_id().with(("np-like", &heard.id)), Sense::click());
     let sr = named(sr, if liked { "Remove from favourites" } else { "Add to favourites" }).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1186,7 +1192,6 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     // Seek: a 4 px line that grows under the pointer, its times below.
     let status = app.audio.status.clone();
     let held = hold.is_some();
-    let steer = app.steered();
     let (total, mix) = match &hold {
         Some((total, mix, _)) => (*total, *mix),
         None if steer.is_some() => (steer.as_ref().map(|r| r.duration as f32).unwrap_or(0.0), 0.0),
