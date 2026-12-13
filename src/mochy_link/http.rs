@@ -15,6 +15,10 @@ use tokio::task::JoinHandle;
 const MAX_HEAD: usize = 32 * 1024;
 const MAX_BODY: usize = 8 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
+// One write's own idle deadline: a player that stops reading without closing
+// holds nothing longer than this, while a stream that keeps flowing can run
+// for as long as the song does.
+const WRITE_IDLE: Duration = Duration::from_secs(30);
 
 /// One request as the link server reads it: the path without its query, the
 /// query split up, headers in lowercase.
@@ -295,10 +299,10 @@ async fn write_response(socket: &mut TcpStream, response: Response, is_head: boo
         head.push_str("\r\n");
     }
     head.push_str("\r\n");
-    out.write_all(head.as_bytes()).await?;
+    write_within(&mut out, head.as_bytes()).await;
     if !is_head {
         match response.body {
-            Body::Bytes(bytes) => out.write_all(&bytes).await?,
+            Body::Bytes(bytes) => write_within(&mut out, &bytes).await,
             Body::File { path, start, len } => {
                 let mut file = tokio::fs::File::open(&path).await?;
                 file.seek(std::io::SeekFrom::Start(start)).await?;
@@ -312,14 +316,22 @@ async fn write_response(socket: &mut TcpStream, response: Response, is_head: boo
                     }
                     // A player that seeks drops the old connection halfway through a song,
                     // nothing to report there.
-                    out.write_all(&buffer[..n]).await?;
+                    write_within(&mut out, &buffer[..n]).await;
                     left -= n as u64;
                 }
             }
         }
     }
-    out.flush().await?;
+    let _ = tokio::time::timeout(WRITE_IDLE, out.flush()).await;
     Ok(())
+}
+
+/// One write with its own idle deadline: a connection that has stopped
+/// reading is given up on — the song's open file and its socket go when the
+/// caller returns — instead of sitting on them forever. The write is left
+/// where the deadline caught it, a stalled far end's problem.
+async fn write_within(out: &mut BufWriter<&mut TcpStream>, bytes: &[u8]) {
+    let _ = tokio::time::timeout(WRITE_IDLE, out.write_all(bytes)).await;
 }
 
 /// Compared in constant time, so the length of a near miss gives nothing away.
