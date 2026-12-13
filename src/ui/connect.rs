@@ -122,6 +122,9 @@ impl ConnectUi {
     }
 
     fn on_paired(&mut self, name: String) {
+        // The pairing screen is over: its listener and advert come down with
+        // it, the same as the back button taking them down.
+        self.link.close_pairing();
         self.sub = DevicesSub::Main;
         self.pair_note = Some((format!("Paired with {name}."), false));
         self.manual_code.clear();
