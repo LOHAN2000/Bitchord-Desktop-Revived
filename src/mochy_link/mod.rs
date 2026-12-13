@@ -304,6 +304,10 @@ pub struct LinkHub {
     me: String,
     path: PathBuf,
     store: RwLock<LinkStore>,
+    /// One save at a time, held from the snapshot to the rename: the temporary
+    /// file is shared, and a second save writing it under the first's feet
+    /// could leave the renamed store half of either.
+    saving: Mutex<()>,
     live: RwLock<HashMap<String, LiveDevice>>,
     server: Mutex<Option<http::Server>>,
     pairing: Mutex<Option<Pairing>>,
@@ -549,6 +553,7 @@ impl LinkHub {
             me: store.device_id.clone(),
             path,
             store: RwLock::new(store),
+            saving: Mutex::new(()),
             live: RwLock::new(HashMap::new()),
             server: Mutex::new(None),
             pairing: Mutex::new(None),
@@ -667,6 +672,11 @@ impl LinkHub {
     }
 
     fn save(&self) -> std::io::Result<()> {
+        // From the snapshot to the rename under one lock: the temporary file
+        // is shared, so a second save writing it under the first's feet could
+        // leave the renamed store half of either, and an older snapshot naming
+        // itself in later would quietly replace a newer one.
+        let _saving = self.saving.lock().map_err(|_| std::io::Error::other("the link's save is wedged"))?;
         let json = serde_json::to_string_pretty(&*self.store.read().unwrap()).map_err(std::io::Error::other)?;
         // By way of a file beside the store: an interrupted write leaves the
         // last good one standing instead of half a file that loads as defaults.
