@@ -1474,9 +1474,13 @@ impl LinkHub {
             });
             // A busy pairing port falls to any port, since the phone finds it by the address it was told.
             if let Ok(server) = http::Server::start(PAIR_PORT, handler).await {
-                // The page can close while the door binds: a listener from a closed
-                // opening would wait for someone who has already left the screen.
-                if !open(self) {
+                // The page can close while the door binds. Installation and the
+                // check for it are one step under the lock close_pairing clears
+                // the slot with: a close that already moved the generation past
+                // this session finds it here and the listener never comes up,
+                // and a close that comes after takes the listener down with it.
+                let mut slot = self.pairing.lock().unwrap();
+                if !open(self) || slot.is_some() {
                     return;
                 }
                 let port = server.port;
@@ -1490,35 +1494,32 @@ impl LinkHub {
                     &addrs,
                     &[(mdns::ATTR_ID, &self.me), (mdns::ATTR_NAME, &name), (mdns::ATTR_KIND, KIND)],
                 );
-                let mut slot = self.pairing.lock().unwrap();
-                if slot.is_none() {
-                    *slot = Some(Pairing { code: new_code(), wrong: 0, port, _server: server });
-                    // On an Android hotspot mDNS often stays quiet on the AP side, so the
-                    // gateway is asked directly for a peer until pairing closes.
-                    let hub = self.clone();
-                    tokio::spawn(async move {
-                        // Only while this opening is the current one: a close in between
-                        // ends the probe rather than letting it speak for a shut page.
-                        while hub.pairing_gen.load(Ordering::Relaxed) == session && hub.pairing.lock().unwrap().is_some() {
-                            let found = match gateway_address() {
-                                Some(gw) => hub.peer_at(&format!("{gw}:{}", PAIR_PORT)).await.ok().filter(|p| !p.id.is_empty() && p.id != hub.me),
-                                None => None,
-                            };
-                            let changed = {
-                                let mut cur = hub.gateway_peer.write().unwrap();
-                                let diff = cur.as_ref().map(|p| (&p.id, &p.host, p.port)) != found.as_ref().map(|p| (&p.id, &p.host, p.port));
-                                if diff {
-                                    *cur = found;
-                                }
-                                diff
-                            };
-                            if changed {
-                                hub.changed();
+                *slot = Some(Pairing { code: new_code(), wrong: 0, port, _server: server });
+                // On an Android hotspot mDNS often stays quiet on the AP side, so the
+                // gateway is asked directly for a peer until pairing closes.
+                let hub = self.clone();
+                tokio::spawn(async move {
+                    // Only while this opening is the current one: a close in between
+                    // ends the probe rather than letting it speak for a shut page.
+                    while hub.pairing_gen.load(Ordering::Relaxed) == session && hub.pairing.lock().unwrap().is_some() {
+                        let found = match gateway_address() {
+                            Some(gw) => hub.peer_at(&format!("{gw}:{}", PAIR_PORT)).await.ok().filter(|p| !p.id.is_empty() && p.id != hub.me),
+                            None => None,
+                        };
+                        let changed = {
+                            let mut cur = hub.gateway_peer.write().unwrap();
+                            let diff = cur.as_ref().map(|p| (&p.id, &p.host, p.port)) != found.as_ref().map(|p| (&p.id, &p.host, p.port));
+                            if diff {
+                                *cur = found;
                             }
-                            tokio::time::sleep(Duration::from_millis(2200)).await;
+                            diff
+                        };
+                        if changed {
+                            hub.changed();
                         }
-                    });
-                }
+                        tokio::time::sleep(Duration::from_millis(2200)).await;
+                    }
+                });
             }
         }
         let _ = self.ensure_server().await;
