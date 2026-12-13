@@ -878,13 +878,17 @@ fn render_main(app: &mut App, ui: &mut Ui) {
                 || app.connect.device_name_draft.trim() != snap.device_name.trim();
             if action_pill(ui, egui::Id::new("dev-name-save"), "Save", false, changed).clicked() && changed {
                 let name = app.connect.device_name_draft.trim().to_owned();
-                // Both ends know this computer by the same name.
-                app.connect.link.update_self(Some(name.clone()), None);
                 match app.connect.host.set_device_name(&name) {
-                    Ok(saved) => app.connect.device_name_draft = saved,
+                    // The host's own saved name is what both integrations then
+                    // go by, so an emptied box takes its default on both ends
+                    // rather than this computer answering to nothing.
+                    Ok(saved) => {
+                        app.connect.device_name_draft = saved.clone();
+                        app.connect.link.update_self(Some(saved), None);
+                        app.toast("Updated device name.");
+                    }
                     Err(err) => app.toast(format!("Failed to save PC name: {err}")),
                 }
-                app.toast("Updated device name.");
             }
         });
         ui.add_space(6.0);
