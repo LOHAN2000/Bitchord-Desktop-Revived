@@ -1016,14 +1016,28 @@ impl LinkHub {
         match req.path.as_str() {
             "/now" => Response::json(&self.now_json(art.as_ref()).await),
             "/play" => {
-                let songs = self.songs_for(device, body.get("songs"));
-                if songs.is_empty() {
+                let placed = self.songs_for_placed(device, body.get("songs"));
+                if placed.is_empty() {
                     return Response::status(400, "no songs");
                 }
-                let index = body.get("index").and_then(|v| v.as_u64()).unwrap_or(0).min(songs.len() as u64 - 1);
+                let wanted = body.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let wire_len = body.get("songs").and_then(|v| v.as_array()).map_or(0, |a| a.len());
+                // The index is a place in the wire's list, not in the songs that
+                // made it past the phone-files filter: the row the phone picked
+                // plays, not the one a dropped file slid onto it. Its own row
+                // being dropped is a no, not a neighbour's song.
+                let index = if wanted < wire_len {
+                    let Some(index) = placed.iter().position(|(place, _)| *place == wanted) else {
+                        return Response::status(400, "that song can't play here");
+                    };
+                    index
+                } else {
+                    placed.len() - 1
+                };
+                let songs: Vec<Track> = placed.into_iter().map(|(_, song)| song).collect();
                 self.emit(LinkEvent::Command(LinkCommand::Play {
                     songs,
-                    index: index as usize,
+                    index,
                     position: body.get("position").and_then(|v| v.as_f64()).unwrap_or(0.0) / 1000.0,
                     from: device.name.clone(),
                 }));
@@ -1096,6 +1110,13 @@ impl LinkHub {
     /// are left out — they can't play here — while a phone file that is a
     /// YouTube song keeps playing from YouTube.
     fn songs_for(&self, device: &PairedDevice, list: Option<&Value>) -> Vec<Track> {
+        self.songs_for_placed(device, list).into_iter().map(|(_, song)| song).collect()
+    }
+
+    /// [`Self::songs_for`], each kept song with the place it held in the wire's
+    /// list: the places let a caller tell which song an index names after the
+    /// ones that can't play here were dropped, instead of the row after them.
+    fn songs_for_placed(&self, device: &PairedDevice, list: Option<&Value>) -> Vec<(usize, Track)> {
         let files: HashSet<String> = self
             .store
             .read()
@@ -1105,10 +1126,15 @@ impl LinkHub {
             .map(|f| f.iter().map(|f| f.song.id.clone()).collect())
             .unwrap_or_default();
         list.and_then(|l| l.as_array())
-            .map(|a| a.iter().filter_map(track_from_wire).collect::<Vec<_>>())
+            .map(|a| {
+                a.iter()
+                    .enumerate()
+                    .filter_map(|(place, s)| Some((place, track_from_wire(s)?)))
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default()
             .into_iter()
-            .filter(|s| !(s.id.starts_with("LOCAL_") || (files.contains(&s.id) && s.id.len() != 11)))
+            .filter(|(_, s)| !(s.id.starts_with("LOCAL_") || (files.contains(&s.id) && s.id.len() != 11)))
             .collect()
     }
 
