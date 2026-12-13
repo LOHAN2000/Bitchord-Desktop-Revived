@@ -257,6 +257,7 @@ fn tick_link(app: &mut App) {
             }
             LinkEvent::Paired { name } => app.connect.on_paired(name),
             LinkEvent::Toast { message } => app.toast(message),
+            LinkEvent::RemotePlay(ok) => app.steer_play_answered(ok),
             LinkEvent::Unreachable => {
                 // A phone answers this computer but can't call it: check the
                 // firewall and put it right, off the UI thread (the check runs

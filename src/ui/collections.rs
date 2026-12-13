@@ -248,6 +248,9 @@ impl App {
                     self.connect.link.remote_play_async(tracks, 0, 0.0, "queue");
                     return;
                 }
+                // The page waits with the list it belongs to, sent once the
+                // phone has taken it.
+                super::steer::SteerPage::Held => return,
                 super::steer::SteerPage::None => {}
             }
         }

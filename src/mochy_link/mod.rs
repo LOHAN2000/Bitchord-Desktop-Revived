@@ -88,6 +88,10 @@ pub enum LinkEvent {
     Settings(follow::FollowSettings),
     Paired { name: String },
     Toast { message: String },
+    /// A list offered to the steered phone was taken (true) or turned away
+    /// (false): the later pages of a playlist still loading here follow it
+    /// only once the phone has the list they belong to.
+    RemotePlay(bool),
     /// A paired phone answers this computer but hasn't called it in a while: on
     /// Windows that's the firewall turning its calls away, and the app checks
     /// and repairs it when this arrives.
@@ -2286,8 +2290,23 @@ impl LinkHub {
             if !hub.steering(&target.0) {
                 return;
             }
-            if let Err(message) = hub.remote_play(target, songs, index, position, mode, None).await {
-                hub.emit(LinkEvent::Toast { message });
+            match hub.remote_play(target, songs, index, position, mode, None).await {
+                Ok(()) => {
+                    // Only a replacement says so: a page joining the phone's
+                    // queue is its own operation and needs no word.
+                    if mode == "play" {
+                        hub.emit(LinkEvent::RemotePlay(true));
+                    }
+                }
+                Err(message) => {
+                    // A list the phone turned away retires the pages of a
+                    // playlist still loading here for it — they must not land
+                    // on whatever the phone had before through /queue.
+                    if mode == "play" {
+                        hub.emit(LinkEvent::RemotePlay(false));
+                    }
+                    hub.emit(LinkEvent::Toast { message });
+                }
             }
         });
     }

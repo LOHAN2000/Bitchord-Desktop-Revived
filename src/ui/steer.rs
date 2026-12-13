@@ -18,6 +18,10 @@ pub(crate) struct Steer {
     /// its later pages follow over while that playlist stays the one playing
     /// there, and a different list starting on the phone retires it.
     remote_fill: Option<QueueFill>,
+    /// The same list while the phone is still being offered it: the pages that
+    /// land in that window wait here with it, sent only once the phone has
+    /// taken the list — a refusal never hears them.
+    remote_fill_pending: Option<(QueueFill, Vec<(Vec<Track>, bool)>)>,
 }
 
 /// Where a playlist's next page goes while the player shows a phone.
@@ -26,6 +30,9 @@ pub(super) enum SteerPage {
     Saved,
     /// Over to the phone, still taking a playlist from this screen.
     Remote,
+    /// Nowhere yet: the phone is still being offered the list this page
+    /// belongs to, so the page waits with it.
+    Held,
     /// Neither of this player's queues, and the mirror would throw it away.
     None,
 }
@@ -83,7 +90,7 @@ impl App {
         // here the same either way.
         let mut mirror = Queue::new(self.queue.repeat);
         mirror.hide_explicit = self.queue.hide_explicit;
-        self.steer = Some(Steer { queue: std::mem::replace(&mut self.queue, mirror), remote_fill: None });
+        self.steer = Some(Steer { queue: std::mem::replace(&mut self.queue, mirror), remote_fill: None, remote_fill_pending: None });
         self.connect.link.remote_watch(true);
         self.drop_pending_play();
     }
@@ -146,6 +153,16 @@ impl App {
             steer.queue.fill_from(id, load, page.to_vec(), more, playing_it);
             to = SteerPage::Saved;
         }
+        if let Some((pending, held)) = steer.remote_fill_pending.as_mut()
+            && pending.id == id
+            && pending.load == load
+        {
+            // The phone is still being offered this list: the page waits with
+            // it, so a phone that turns the list away never hears the page for
+            // a queue it never took.
+            held.push((page.to_vec(), more));
+            return SteerPage::Held;
+        }
         if steer.remote_fill.as_ref().is_some_and(|f| f.id == id && f.load == load) {
             // The phone is on a playlist this screen is still loading: its pages
             // follow over, until the last of them has landed and nothing more
@@ -165,13 +182,37 @@ impl App {
     /// play: whatever was still about to play here is dropped, so a collection
     /// that finishes loading later can't supersede the pick the phone already
     /// took. `fill`: a playlist still coming in, whose later pages follow over
-    /// while it stays the one playing there — a later pick retires it.
+    /// while it stays the one playing there — a later pick retires it, and the
+    /// pages hold until the phone has taken the list.
     pub(super) fn play_remote(&mut self, tracks: Vec<Track>, index: usize, fill: Option<QueueFill>) {
         self.drop_pending_play();
         if let Some(steer) = self.steer.as_mut() {
-            steer.remote_fill = fill;
+            steer.remote_fill_pending = fill.map(|fill| (fill, Vec::new()));
         }
         self.connect.link.remote_play_async(tracks, index, 0.0, "play");
+    }
+
+    /// The phone's answer to a list this screen offered it: taken, and the
+    /// pages that waited go now with the fill still open for the ones to come
+    /// (or closed, when the last of them already waited) — or turned away, and
+    /// the waiting pages are retired with the fill that would have carried
+    /// them, never sent on to whatever the phone had before.
+    pub(super) fn steer_play_answered(&mut self, ok: bool) {
+        let Some(steer) = self.steer.as_mut() else { return };
+        let pending = steer.remote_fill_pending.take();
+        if !ok {
+            return;
+        }
+        let mut fill = None;
+        if let Some((taken, held)) = pending {
+            // The last page already waited: the fill is done, and stays closed.
+            let done = held.last().is_some_and(|(_, more)| !more);
+            for (tracks, _) in held {
+                self.connect.link.remote_play_async(tracks, 0, 0.0, "queue");
+            }
+            fill = (!done).then_some(taken);
+        }
+        steer.remote_fill = fill;
     }
 
     /// The desktop queue set aside while the player shows the phone's, for the
