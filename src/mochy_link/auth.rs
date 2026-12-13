@@ -44,10 +44,10 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn random_hex(len: usize) -> String {
+fn random_hex(len: usize) -> Result<String, getrandom::Error> {
     let mut bytes = vec![0u8; len];
-    let _ = getrandom::fill(&mut bytes);
-    hex(&bytes)
+    getrandom::fill(&mut bytes)?;
+    Ok(hex(&bytes))
 }
 
 // The call written out the one way both sides agree on, so what's signed is
@@ -72,14 +72,16 @@ fn sign(key: &str, text: &str) -> String {
 /// The header for one call to a paired device, made fresh each time from the url
 /// and body it's about to send. `skew` is how far the other side's clock runs
 /// ahead of this one's, learned when it turned a call away for the time.
-pub fn header(me: &str, key: &str, method: &str, url: &str, body: &[u8], skew_ms: i64) -> String {
+/// No header comes back when the nonce can't be made — a repeated one would
+/// only be turned away as a copy anyway.
+pub fn header(me: &str, key: &str, method: &str, url: &str, body: &[u8], skew_ms: i64) -> Result<String, getrandom::Error> {
     let parsed = url::Url::parse(url).ok();
     let path = parsed.as_ref().map(|u| percent_decode_path(u.path())).unwrap_or_default();
     let query: HashMap<String, String> = parsed.map(|u| u.query_pairs().into_owned().collect()).unwrap_or_default();
     let time = now_ms() + skew_ms;
-    let nonce = random_hex(12);
+    let nonce = random_hex(12)?;
     let mac = sign(key, &canonical(method, &path, &query, time, &nonce, body));
-    format!("{} {} {} {} {}", SCHEME, me, time, nonce, mac)
+    Ok(format!("{} {} {} {} {}", SCHEME, me, time, nonce, mac))
 }
 
 /// The query for a link a player opens with no header of ours, only the path is
@@ -225,7 +227,7 @@ mod tests {
 
     #[test]
     fn signed_calls_check_out_once() {
-        let auth = header("phone", "secret", "POST", "http://10.0.0.2:47801/control?b=2&a=1", b"{}", 0);
+        let auth = header("phone", "secret", "POST", "http://10.0.0.2:47801/control?b=2&a=1", b"{}", 0).unwrap();
         let req = request("POST", "/control", &[("a", "1"), ("b", "2")], &[(HEADER, &auth)], b"{}");
         let mut verifier = Verifier::default();
         assert_eq!(verifier.verify(&req, |id| (id == "phone").then(|| "secret".to_string())), Ok("phone".into()));
@@ -236,10 +238,10 @@ mod tests {
 
     #[test]
     fn refusals_say_why() {
-        let auth = header("phone", "secret", "GET", "http://10.0.0.2:47801/hello", b"", 0);
+        let auth = header("phone", "secret", "GET", "http://10.0.0.2:47801/hello", b"", 0).unwrap();
         let req = request("GET", "/hello", &[], &[(HEADER, &auth)], b"");
         assert_eq!(Verifier::default().verify(&req, |_| None), Err(Refusal::Unknown));
-        let late = header("phone", "secret", "GET", "http://10.0.0.2:47801/hello", b"", -20 * 60_000);
+        let late = header("phone", "secret", "GET", "http://10.0.0.2:47801/hello", b"", -20 * 60_000).unwrap();
         let req = request("GET", "/hello", &[], &[(HEADER, &late)], b"");
         assert_eq!(Verifier::default().verify(&req, |_| Some("secret".into())), Err(Refusal::Clock));
         let bare = request("GET", "/hello", &[], &[], b"");

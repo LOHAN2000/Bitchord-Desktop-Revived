@@ -858,17 +858,20 @@ impl LinkHub {
     }
 
     /// A call to a paired device signed with the key both sides worked out at
-    /// pairing, on its clock; a post when there's a body.
-    fn signed(&self, client: &reqwest::Client, url: String, (id, key): (&str, &str), body: Option<&Value>) -> reqwest::RequestBuilder {
+    /// pairing, on its clock; a post when there's a body. A call that can't be
+    /// signed — the system wouldn't give random bytes — doesn't get one built,
+    /// the error says why and the send never happens.
+    fn signed(&self, client: &reqwest::Client, url: String, (id, key): (&str, &str), body: Option<&Value>) -> Result<reqwest::RequestBuilder, String> {
         let bytes = body.map(|b| serde_json::to_vec(b).unwrap_or_default());
         let method = if bytes.is_some() { "POST" } else { "GET" };
         let skew = self.skews.lock().ok().and_then(|s| s.get(id).copied()).unwrap_or(0);
-        let header = auth::header(&self.me, key, method, &url, bytes.as_deref().unwrap_or_default(), skew);
+        let header = auth::header(&self.me, key, method, &url, bytes.as_deref().unwrap_or_default(), skew)
+            .map_err(|_| "couldn't sign the call".to_string())?;
         let request = match bytes {
             Some(b) => client.post(url).header("Content-Type", "application/json; charset=utf-8").body(b),
             None => client.get(url),
         };
-        request.header(auth::HEADER, header)
+        Ok(request.header(auth::HEADER, header))
     }
 
     async fn route(self: Arc<Self>, req: Request) -> Response {
@@ -1293,7 +1296,11 @@ impl LinkHub {
             let hub = self.clone();
             let url = format!("{}/unlink", live.base());
             runtime.spawn(async move {
-                let _ = hub.signed(&hub.client, url, (&live.id, &live.key), Some(&json!({}))).send().await;
+                // An unlink that can't be signed isn't sent: this side forgets
+                // the device either way, which is what the call asked for.
+                if let Ok(call) = hub.signed(&hub.client, url, (&live.id, &live.key), Some(&json!({}))) {
+                    let _ = call.send().await;
+                }
             });
         }
         self.forget(id);
@@ -1710,7 +1717,10 @@ impl LinkHub {
             let url = format!("{}/hello?port={}&kind={}", base_url(&host, port), my_port, KIND);
             // A clock found to be off is put right and asked once more straight away.
             for _ in 0..2 {
-                match self.signed(&self.client, url.clone(), (&device.id, &device.key), None).timeout(Duration::from_secs(6)).send().await {
+                // A call that can't be signed isn't sent: this target had its
+                // chance and the next address is tried.
+                let Ok(call) = self.signed(&self.client, url.clone(), (&device.id, &device.key), None) else { break };
+                match call.timeout(Duration::from_secs(6)).send().await {
                     Ok(r) if r.status().as_u16() == 200 => {
                         if let Ok(mut strikes) = self.strikes.lock() {
                             strikes.remove(id);
@@ -1866,7 +1876,10 @@ impl LinkHub {
                     .filter(|t| added.contains(&t.id))
                     .collect();
                 let body = changes_body(&rows, &unliked);
-                let sent = self.signed(&self.client, format!("{}/changes", base), (&live.id, &live.key), Some(&body)).send().await;
+                let Ok(call) = self.signed(&self.client, format!("{}/changes", base), (&live.id, &live.key), Some(&body)) else {
+                    return Err(format!("Couldn't send likes to {}", device.name));
+                };
+                let sent = call.send().await;
                 match sent {
                     Ok(r) if r.status().is_success() => summary.push(format!("sent {} likes", added.len())),
                     Ok(r) if r.status().as_u16() == 403 => {}
@@ -1899,7 +1912,8 @@ impl LinkHub {
     /// of them, kept for the devices page's count and to know which queued songs
     /// only live there.
     async fn pull_files(&self, id: &str, base: &str, key: &str) {
-        let Ok(r) = self.signed(&self.client, format!("{}/files", base), (id, key), None).send().await else { return };
+        let Ok(call) = self.signed(&self.client, format!("{}/files", base), (id, key), None) else { return };
+        let Ok(r) = call.send().await else { return };
         let Ok(list) = r.json::<Vec<Value>>().await else { return };
         let mut files = Vec::new();
         for f in list {
@@ -1914,6 +1928,7 @@ impl LinkHub {
         self.store.write().unwrap().files.insert(id.to_string(), files);
         self.save();
         self.changed();
+        Ok(())
     }
 
     // steering another device
@@ -1998,7 +2013,7 @@ impl LinkHub {
         let live = self.live_device(&target.0).ok_or_else(|| format!("{} isn't around", target.1))?;
         let url = format!("{}{}", live.base(), path);
         let r = self
-            .signed(&self.client, url, (&live.id, &live.key), body.as_ref())
+            .signed(&self.client, url, (&live.id, &live.key), body.as_ref())?
             .timeout(Duration::from_secs(8))
             .send()
             .await
