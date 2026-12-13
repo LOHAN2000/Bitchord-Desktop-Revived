@@ -1056,10 +1056,17 @@ impl LinkHub {
                     placed.len() - 1
                 };
                 let songs: Vec<Track> = placed.into_iter().map(|(_, song)| song).collect();
+                // A place in a song that can't be one — a finite but absurd
+                // number — is turned away here, before the command is queued,
+                // so the phone never hears a yes for a play that was dropped.
+                let at = body.get("position").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0) / 1000.0;
+                let Ok(position) = Duration::try_from_secs_f64(at) else {
+                    return Response::status(400, "that position can't be a place in a song");
+                };
                 self.emit(LinkEvent::Command(LinkCommand::Play {
                     songs,
                     index,
-                    position: body.get("position").and_then(|v| v.as_f64()).unwrap_or(0.0) / 1000.0,
+                    position: position.as_secs_f64(),
                     from: device.name.clone(),
                 }));
                 Response::ok()
