@@ -1086,6 +1086,8 @@ pub struct App {
     launch_at_login: bool,
     /// Settings › Window: draw with wgpu (Vulkan) from the next start (renderer.rs).
     pub(super) wgpu_renderer: bool,
+    /// Settings › Window: opt out of RivaTuner Statistics Server overlay on Windows (rtss.rs).
+    disable_rtss: bool,
     /// The app icon (`appicon::ALL` id) shown on the window and in the tray.
     app_icon: &'static str,
     /// The tray icon, up from the first frame (ForkChord's tray: Open, transport,
@@ -1198,6 +1200,7 @@ impl App {
         });
         let app_icon = crate::appicon::load(backend.data_dir());
         let wgpu_renderer = crate::renderer::load(backend.data_dir()) == crate::renderer::Renderer::Wgpu;
+        let disable_rtss = crate::rtss::load(backend.data_dir());
         // Updates reinstall the shortcuts with the classic icon: always put ours back,
         // and keep the Start menu link pointing at this exe.
         crate::appicon::sync_shortcuts(app_icon, backend.data_dir());
@@ -1440,6 +1443,7 @@ impl App {
             mini_x11: get("mini_x11").is_some_and(|v| v == "1"),
             launch_at_login: crate::autostart::enabled(),
             wgpu_renderer,
+            disable_rtss,
             app_icon,
             tray: None,
             tray_registered_at: None,

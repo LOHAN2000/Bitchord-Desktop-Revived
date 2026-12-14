@@ -4026,6 +4026,31 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
                 app.restart(ui.ctx());
             }
         }
+        // RTSS hooks OpenGL and Vulkan windows to draw its overlay; the opt-out export
+        // has to be in place before the first frame, so it too asks for a restart.
+        if cfg!(windows) {
+            divider(ui);
+            let title = "Disable RTSS overlay";
+            let desc = "Ask RivaTuner Statistics Server not to show its FPS and hardware overlay over this window.";
+            setting_row(ui, title, Some(desc), |ui| {
+                if toggle(ui, &mut app.disable_rtss, title).changed()
+                    && let Err(e) = crate::rtss::save(app.backend.data_dir(), app.disable_rtss)
+                {
+                    log::warn!("rtss: couldn't save the setting: {e}");
+                }
+            });
+            #[cfg(windows)]
+            if app.disable_rtss != crate::rtss::active() {
+                divider(ui);
+                let mut restart = false;
+                setting_row(ui, "Restart to apply", Some("The RTSS overlay setting takes effect from the next start."), |ui| {
+                    restart = pill(ui, "Restart now", None, true).clicked();
+                });
+                if restart {
+                    app.restart(ui.ctx());
+                }
+            }
+        }
     });
 }
 
