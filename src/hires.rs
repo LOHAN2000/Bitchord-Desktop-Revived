@@ -273,6 +273,10 @@ pub(crate) struct Candidate {
     format: String,
     atmos: bool,
     stream_url: Option<String>,
+    /// The row's own word on its format naming a streaming manifest (DASH/HLS):
+    /// its `/stream` answer defers in playback states, so the walk skips it
+    /// before minting, and the row's `streamURL` (never a manifest) still can.
+    stated_manifest: bool,
 }
 
 /// A server's recent searches, remembering the order they arrived: a full cache sheds
@@ -429,6 +433,17 @@ impl Client {
     /// included). A miss is `None`, not a fault. A full manifest rendition is tried
     /// during an upgrade or when playback has no other source to start from.
     async fn open(self: &Arc<Self>, http: &reqwest::Client, candidate: &Candidate, atmos: bool, lookup: Lookup) -> anyhow::Result<Option<Stream>> {
+        // A manifest answer isn't playable yet in this state, and minting it — or
+        // waiting its timeout out — only burns the walk's budget before the rows
+        // that can play. Only the states that may try a manifest row mint one;
+        // the walks that can't skip the row before asking.
+        if !matches!(lookup, Lookup::Startup | Lookup::Upgrade { .. } | Lookup::Refresh) {
+            // The row's own stated format is the cheapest word on whether its
+            // `/stream` answer is a manifest; a row that says so spends no mint.
+            if candidate.stated_manifest {
+                return Ok(None);
+            }
+        }
         let manifest = self.manifest(http).await?;
         self.stream(http, &manifest, candidate, atmos, lookup).await
     }
@@ -527,7 +542,9 @@ impl Client {
             let dash = matches!(transport.trim().to_ascii_lowercase().as_str(), "dash" | "mpd" | "application/dash+xml");
             // Avoid an expensive download while fallback audio can start. When
             // nothing else can play, the startup lookup can try within its deadline.
-            anyhow::ensure!(matches!(lookup, Lookup::Startup | Lookup::Upgrade { .. } | Lookup::Refresh), "a manifest rendition is deferred until needed for playback or an upgrade");
+            if !matches!(lookup, Lookup::Startup | Lookup::Upgrade { .. } | Lookup::Refresh) {
+                return Err(anyhow::Error::new(ManifestAnswer));
+            }
             anyhow::ensure!(dash, "the addon returned a streaming manifest, not a file");
             let audio = match crate::dash::fetch(http, &stated_url).await {
                 Err(e) if !matches!(lookup, Lookup::Refresh) && crate::stream::is_media_rejected(&e) => {
@@ -810,6 +827,15 @@ async fn open_first(http: &reqwest::Client, client: &Arc<Client>, candidates: &[
                 }
                 sent_lossless = true;
             }
+            // The addon answers this track in manifests, and this lookup state
+            // defers them: auditioning the next row only mints another deferral,
+            // so the walk stops here — playback goes to the source after the
+            // addon (or YouTube) at once, and the playing state's own upgrade
+            // pass later mints the manifest copy it can use.
+            Ok(Err(e)) if e.is::<ManifestAnswer>() => {
+                log::info!("hi-res {}: candidate {} answered a manifest; skipping the rest of its rows for this lookup", client.host(), candidate.id);
+                return;
+            }
             Ok(Err(e)) => log::info!("hi-res {}: candidate {} skipped: {e:#}", client.host(), candidate.id),
             Err(_) => log::info!("hi-res {}: candidate {} timed out", client.host(), candidate.id),
             Ok(_) => {}
@@ -910,15 +936,28 @@ fn candidate(v: &Value) -> Option<Candidate> {
     if id.is_empty() || title.is_empty() {
         return None;
     }
+    let format = v.get("format").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+    // The row's transport, wherever the addon put it — `format` is it for most,
+    // but some put it in `manifest`, `mediaType` or `mimeType` instead, the
+    // same keys the stream answer reads. Scoped: the borrow of `format` ends
+    // before the struct takes it by value.
+    let stated_manifest = {
+        let transport = ["manifest", "mediaType", "mimeType"].iter()
+            .filter_map(|k| v.get(*k).and_then(Value::as_str).map(str::trim))
+            .find(|s| !s.is_empty() && is_manifest(s))
+            .unwrap_or(format.as_str());
+        is_manifest(transport) || v.get("streamURL").and_then(Value::as_str).is_some_and(|u| is_manifest(u.trim()))
+    };
     Some(Candidate {
         id: id.to_owned(),
         title: title.to_owned(),
         artist: v.get("artist").and_then(Value::as_str).unwrap_or("").trim().to_owned(),
         duration: seconds(v.get("duration").unwrap_or(&Value::Null)),
         quality: v.get("audioQuality").and_then(Value::as_str).unwrap_or("").trim().to_owned(),
-        format: v.get("format").and_then(Value::as_str).unwrap_or("").trim().to_owned(),
+        format,
         atmos: json_is_atmos(v),
         stream_url: v.get("streamURL").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+        stated_manifest,
     })
 }
 
@@ -1088,8 +1127,31 @@ fn number_before(text: &str, unit: &str) -> Option<f64> {
 
 fn rank(mut candidates: Vec<Candidate>, title: &str, artist: &str, duration: Option<u32>, prefer_atmos: bool) -> Vec<Candidate> {
     let mut scored: Vec<(Candidate, i32)> = candidates.drain(..).filter_map(|c| score(&c, title, artist, duration, prefer_atmos).map(|s| (c, s))).collect();
-    scored.sort_by(|a, b| b.1.cmp(&a.1));
+    // The stated quality breaks ties the match score leaves: the rows of one
+    // recording are opened one at a time, and the finest stated copy is the one
+    // to open first — the walk's budget goes to the rendition the listener is
+    // there for instead of to a copy a finer row supersedes.
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| row_rung(&b.0).cmp(&row_rung(&a.0))));
     scored.into_iter().map(|(c, _)| c).collect()
+}
+
+/// A search row's stated quality as a rung of the ladder `Info::rung` climbs. The
+/// rows the search answered for the same recording are opened one at a time, so
+/// the finest stated copy leads the walk: the first `/stream` answer is the
+/// correct one to open (the hi-res FLAC behind a manifest answer, say) rather
+/// than whichever row the search happened to list first. Atmos is not a rung
+/// here: the Atmos rounds already lead with those rows when the preference is
+/// on, and a listener with it off shouldn't be handed an Atmos copy for
+/// ranking ahead.
+fn row_rung(candidate: &Candidate) -> u8 {
+    let text = format!("{} {}", candidate.quality, candidate.format).to_ascii_lowercase();
+    if ["hi-res", "hi_res", "hires", "master", "24bit", "24-bit", "max"].iter().any(|w| text.contains(w)) {
+        2
+    } else if has_lossless_word(&text) {
+        1
+    } else {
+        0
+    }
 }
 
 fn score(candidate: &Candidate, title: &str, artist: &str, duration: Option<u32>, prefer_atmos: bool) -> Option<i32> {
@@ -1448,6 +1510,22 @@ impl std::fmt::Display for AuthError {
     }
 }
 
+/// A `/stream` answer that is a streaming manifest (DASH/HLS), met in a lookup
+/// state that defers it (playback waiting on its fallback first). Not a fault of
+/// the row or of the addon: the same addon's next rows answer the same transport,
+/// so the walk stops auditioning them instead of minting each one for a deferral
+/// — the manifest copy is minted once more later, from the state that plays it.
+#[derive(Debug)]
+struct ManifestAnswer;
+
+impl std::fmt::Display for ManifestAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "a manifest rendition is deferred until needed for playback or an upgrade")
+    }
+}
+
+impl std::error::Error for ManifestAnswer {}
+
 impl std::error::Error for AuthError {}
 
 /// The reason a `401 {"error":"bitchord_auth",…}` answer gave, for the log line.
@@ -1578,6 +1656,46 @@ mod tests {
         assert!(stream.is_none(), "the rendition never answers");
         server.abort();
         media_server.abort();
+    }
+
+    /// A playback walk on an addon whose rows are all manifest answers (an addon
+    /// that only serves DASH, say) spends no mint waiting them out: each row is
+    /// skipped before `/stream` is asked, so the walk answers at once and the
+    /// source after the addon — or YouTube — starts playing immediately. The
+    /// upgrade pass still mints, because audio is already playing there.
+    #[tokio::test]
+    async fn playback_skips_manifest_rows_without_minting_them() {
+        let (minted, mut mints) = tokio::sync::mpsc::unbounded_channel();
+        let (base, server) = serve(move |path, _| {
+            let minted = minted.clone();
+            async move {
+                let body = match path.as_str() {
+                    "/manifest.json" => r#"{"id":"test"}"#,
+                    "/search" => r#"{"tracks":[{"id":"song","title":"Test Song","artist":"Test Artist","format":"dash"}]}"#,
+                    "/stream/song" => {
+                        minted.send(()).unwrap();
+                        r#"{"url":"https://example.invalid/test.mpd","format":"dash"}"#
+                    }
+                    _ => panic!("unexpected addon request: {path}"),
+                };
+                (200, body.to_owned())
+            }
+        }).await;
+        let client = Arc::new(Client::new(&base).unwrap());
+        let track = crate::model::Track {
+            title: "Test Song".into(),
+            artists: vec![crate::model::Link { name: "Test Artist".into(), id: None }],
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let started = tokio::time::Instant::now();
+        let deadline = started + Duration::from_secs(5);
+        assert!(find(&http, std::slice::from_ref(&client), &track, false, deadline, Lookup::Playback).await.is_none());
+        // The whole walk took a fraction of its budget, not the row timeouts it
+        // spent before the rows were skipped at the search answer.
+        assert!(started.elapsed() < Duration::from_secs(1), "the manifest walk took {:?}", started.elapsed());
+        assert!(mints.try_recv().is_err(), "the manifest row must not be minted in playback");
+        server.abort();
     }
 
     /// A lossless row whose file answers only a handful of bytes (issue #84: a dead
@@ -2025,6 +2143,7 @@ mod tests {
             format: String::new(),
             atmos: false,
             stream_url: None,
+            stated_manifest: false,
         };
         let pick = |title: &str| rank(vec![target(title)], "Call Me Maybe", "Carly Rae Jepsen", Some(202), false).len();
         assert_eq!(pick("Call Me Maybe"), 1);
@@ -2043,6 +2162,7 @@ mod tests {
             format: String::new(),
             atmos: false,
             stream_url: None,
+            stated_manifest: false,
         };
         let pick = |title: &str| rank(vec![row(title)], "アイドル", "YOASOBI", Some(200), false).len();
         assert_eq!(pick("アイドル"), 1);
@@ -2117,6 +2237,7 @@ mod tests {
             format: String::new(),
             atmos: false,
             stream_url: None,
+            stated_manifest: false,
         };
         score(&row, title, artist, None, false).is_some()
     }
@@ -2132,6 +2253,7 @@ mod tests {
             format: String::new(),
             atmos: false,
             stream_url: None,
+            stated_manifest: false,
         };
         let pick = |artist: &str| rank(vec![row(artist)], "Call Me Maybe", "Carly Rae Jepsen", Some(202), false).len();
         assert_eq!(pick(""), 0);
@@ -2154,6 +2276,7 @@ mod tests {
             format: String::new(),
             atmos: false,
             stream_url: None,
+            stated_manifest: false,
         };
         let pick = |secs: u32| rank(vec![row(secs)], "Call Me Maybe", "Carly Rae Jepsen", Some(202), false).len();
         assert_eq!(pick(200), 1);
@@ -2172,6 +2295,7 @@ mod tests {
             format: String::new(),
             atmos,
             stream_url: None,
+            stated_manifest: false,
         };
         let rows = vec![row("plain", "Carly Rae Jepsen", false), row("atmos", "Carly Jepsen", true)];
         let ranked = rank(rows, "Call Me Maybe", "Carly Rae Jepsen", Some(202), true);
