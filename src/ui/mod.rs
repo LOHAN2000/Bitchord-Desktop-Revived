@@ -972,6 +972,8 @@ pub struct App {
     /// Settings › Appearance: no UI transition takes time — panels, hovers and the
     /// now-playing slide land at once, and a record cover doesn't spin.
     reduce_motion: bool,
+    /// Settings › Appearance: a mouse wheel's notches glide (#447); touchpads scroll as before.
+    smooth_scroll: bool,
     /// Settings › Appearance: the shadow and glow under the cover in Now playing.
     cover_fx: bool,
     /// Settings › Appearance: the theme's blur and glow on the lyrics in Now playing.
@@ -1582,6 +1584,7 @@ impl App {
             animated_covers: get("animated_covers").is_none_or(|v| v == "1"),
             visual: theme::VisualPreset::from_key(&get("visual_preset").unwrap_or_default()),
             reduce_motion: get("reduce_motion").is_some_and(|v| v == "1"),
+            smooth_scroll: get("smooth_scroll").is_none_or(|v| v == "1"),
             cover_fx: get("cover_fx").is_none_or(|v| v == "1"),
             lyric_fx: get("lyric_fx").is_none_or(|v| v == "1"),
             lyric_light: get("lyric_light").is_some_and(|v| v == "1"),
@@ -2909,6 +2912,7 @@ impl eframe::App for App {
             }
         }
         let viewport_h = raw.screen_rect.map_or(800.0, |r| r.height());
+        self.wheel.smooth = self.smooth_scroll;
         // Ahead of smooth scrolling: the wheel over a seek bar seeks rather than scrolls.
         self.seek_by_wheel(ctx, &mut raw.events, raw.time.unwrap_or(0.0));
         if self.wheel.filter(&mut raw.events, raw.time.unwrap_or(0.0), raw.predicted_dt, viewport_h) {
@@ -3084,6 +3088,7 @@ impl eframe::App for App {
             storage.set_string("visual_preset", self.visual.key().to_owned());
         }
         storage.set_string("reduce_motion", b(self.reduce_motion));
+        storage.set_string("smooth_scroll", b(self.smooth_scroll));
         storage.set_string("cover_fx", b(self.cover_fx));
         storage.set_string("lyric_fx", b(self.lyric_fx));
         storage.set_string("lyric_light", b(self.lyric_light));

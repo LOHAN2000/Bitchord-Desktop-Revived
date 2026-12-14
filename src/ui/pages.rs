@@ -3686,6 +3686,10 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
             }
         });
         divider(ui);
+        setting_row(ui, "Smooth scrolling", Some("A mouse wheel's notches glide. Off, each one scrolls at once. Touchpads scroll the same either way."), |ui| {
+            toggle(ui, &mut app.smooth_scroll, "Smooth scrolling");
+        });
+        divider(ui);
         setting_row(ui, "Cover shadow and glow", Some("The soft shadow and the glow under the cover in Now playing."), |ui| {
             if toggle(ui, &mut app.cover_fx, "Cover shadow and glow").changed() {
                 app.visual = theme::VisualPreset::Custom;
