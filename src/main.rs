@@ -12,6 +12,7 @@ mod recognize;
 mod airplay;
 mod art;
 mod audio;
+mod awake;
 mod backend;
 mod bidi;
 mod cache;

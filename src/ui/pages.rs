@@ -2499,6 +2499,10 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
             }
         });
         divider(ui);
+        setting_row(ui, "Keep the screen on while music plays", Some("While a song plays, the app asks the system to keep the display on, as it does for a music video. Either way, music asks the computer not to go to sleep."), |ui| {
+            toggle(ui, &mut app.keep_screen_on, "Keep the screen on while music plays");
+        });
+        divider(ui);
         setting_row(ui, "Skip non-music parts", Some("Jump over talking, skits and sponsor breaks in music videos, as marked by the SponsorBlock community. Album songs don't have any."), |ui| {
             if toggle(ui, &mut app.sponsorblock, "Skip non-music parts").changed() {
                 app.request_segments();
