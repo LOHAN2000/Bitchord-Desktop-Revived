@@ -84,8 +84,10 @@ pub enum LinkEvent {
     Command(LinkCommand),
     /// A phone's likes came over in a sync, to apply to the liked library.
     Likes { liked: Vec<Track>, unliked: Vec<String> },
-    /// A controller changed this computer's settings, to apply and save.
-    Settings(follow::FollowSettings),
+    /// A controller's settings patch, the keys it moved with the values it
+    /// moved them to, to apply — exactly those keys, so a key the patch
+    /// didn't touch keeps whatever this side has it at.
+    Settings(Map<String, Value>),
     Paired { name: String },
     Toast { message: String },
     /// A list offered to the steered phone was taken (`true`) or turned away
@@ -1142,27 +1144,32 @@ impl LinkHub {
                 // A controller's settings land here as a whole set, one key at a time from an older phone.
                 if req.method == "POST" {
                     // Patches are applied to the settings the hub keeps, in arrival
-                    // order, and the merged set is what goes out: two patches in
+                    // order, and the merged set is what stays: two patches in
                     // before the UI's next tick must not have the second one carry
-                    // an older copy of the key the first one just set.
-                    let merged = {
+                    // an older copy of the key the first one just set. What goes
+                    // out is only what this patch moved — a whole snapshot would
+                    // carry the hub's older say of a key the desktop is still
+                    // editing, and applying it would write that older say back
+                    // over the newer local one.
+                    let (took, moved) = {
                         let mut settings = self.settings.write().unwrap();
-                        match body.get("values").and_then(|v| v.as_object()) {
-                            Some(values) => follow::apply(&mut settings, values).then(|| settings.clone()),
+                        let before = follow::values(&settings);
+                        let took = match body.get("values").and_then(|v| v.as_object()) {
+                            Some(values) => follow::apply(&mut settings, values),
                             None => {
                                 let key = body.get("key").and_then(|v| v.as_str()).unwrap_or_default();
-                                follow::apply_one(&mut settings, key, body.get("value").unwrap_or(&Value::Null)).then(|| settings.clone())
+                                follow::apply_one(&mut settings, key, body.get("value").unwrap_or(&Value::Null))
                             }
-                        }
+                        };
+                        (took, follow::changed(&follow::values(&settings), &before))
                     };
-                    match merged {
-                        Some(merged) => self.emit(LinkEvent::Settings(merged)),
-                        // A whole-set patch with nothing this app takes is fine;
-                        // one key nothing knows is refused, as before.
-                        None if body.get("values").and_then(|v| v.as_object()).is_none() => {
-                            return Response::status(400, "unknown setting");
-                        }
-                        None => {}
+                    // A whole-set patch with nothing this app takes is fine;
+                    // one key nothing knows is refused, as before.
+                    if !took && body.get("values").and_then(|v| v.as_object()).is_none() {
+                        return Response::status(400, "unknown setting");
+                    }
+                    if !moved.is_empty() {
+                        self.emit(LinkEvent::Settings(moved));
                     }
                 }
                 Response::json(&json!({ "settings": self.settings.read().unwrap().list() }))

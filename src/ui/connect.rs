@@ -244,31 +244,68 @@ fn tick_link(app: &mut App, ctx: &egui::Context) {
                     app.apply(super::Action::LikeMany(gone, false));
                 }
             }
-            LinkEvent::Settings(settings) => {
-                // A controller's settings win here, exactly the ones that follow.
-                // Each also goes to whoever does its work — the skip-silence and
-                // quality setters, the explicit filter's — or the saved value
-                // says one thing and what plays here keeps doing another. The
-                // explicit filter is the only one with side work attached, and a
-                // set that leaves it as it was doesn't redo that work: the redo
-                // empties the open suggestion list, which an unrelated phone
-                // setting must not.
-                app.normalize = if settings.normalize { crate::audio::Normalize::Normal } else { crate::audio::Normalize::Off };
-                app.audio.set_normalize(app.normalize);
-                app.skip_silence = settings.skip_silence;
-                app.audio.set_skip_silence(settings.skip_silence);
-                app.autoplay = settings.autoplay;
-                app.high_quality = settings.high_quality;
-                app.backend.set_high_quality(settings.high_quality);
-                let explicit_changed = app.hide_explicit != settings.hide_explicit;
-                app.hide_explicit = settings.hide_explicit;
-                if explicit_changed {
-                    app.set_hide_explicit();
+            LinkEvent::Settings(moved) => {
+                // A controller's patch, exactly the keys it moved: each goes to
+                // whoever does its work — the skip-silence and quality setters,
+                // the explicit filter's — or the saved value says one thing and
+                // what plays here keeps doing another. The keys the patch
+                // didn't touch keep whatever this side has them at, so a
+                // desktop edit made before the next push survives to be pushed
+                // instead of being written over by the hub's older say. The
+                // explicit filter is the only one with side work attached, and
+                // a patch that leaves it as it was doesn't redo that work: the
+                // redo empties the open suggestion list, which an unrelated
+                // phone setting must not.
+                for (key, value) in &moved {
+                    let took = match key.as_str() {
+                        "normalize" => {
+                            app.normalize = if value.as_bool().unwrap_or(false) { crate::audio::Normalize::Normal } else { crate::audio::Normalize::Off };
+                            app.audio.set_normalize(app.normalize);
+                            true
+                        }
+                        "skipSilence" => {
+                            app.skip_silence = value.as_bool().unwrap_or(false);
+                            app.audio.set_skip_silence(app.skip_silence);
+                            true
+                        }
+                        "autoplay" => {
+                            app.autoplay = value.as_bool().unwrap_or(false);
+                            true
+                        }
+                        "audioQuality" => {
+                            app.high_quality = value.as_str() != Some("LOW");
+                            app.backend.set_high_quality(app.high_quality);
+                            true
+                        }
+                        "hideExplicit" => {
+                            let hide = value.as_bool().unwrap_or(false);
+                            let explicit_changed = app.hide_explicit != hide;
+                            app.hide_explicit = hide;
+                            if explicit_changed {
+                                app.set_hide_explicit();
+                            }
+                            true
+                        }
+                        _ => false,
+                    };
+                    // The pushed baseline takes this key alone, so the frame's
+                    // own push measures from the hub's say of it — or a patch
+                    // here would echo the phone's own set back to it — while
+                    // the keys the patch didn't touch keep what the push last
+                    // measured, edits included.
+                    if took
+                        && let Some(before) = app.connect.settings_pushed.as_mut()
+                    {
+                        match key.as_str() {
+                            "normalize" => before.normalize = app.normalize != crate::audio::Normalize::Off,
+                            "skipSilence" => before.skip_silence = app.skip_silence,
+                            "autoplay" => before.autoplay = app.autoplay,
+                            "audioQuality" => before.high_quality = app.high_quality,
+                            "hideExplicit" => before.hide_explicit = app.hide_explicit,
+                            _ => {}
+                        }
+                    }
                 }
-                // The hub's settings are what this frame's own push measures
-                // from now, or a patch here would echo the phone's own set back
-                // to it.
-                app.connect.settings_pushed = Some(settings);
             }
             LinkEvent::Paired { name } => app.connect.on_paired(name),
             LinkEvent::Toast { message } => app.toast(message),
