@@ -343,10 +343,12 @@ pub struct LinkHub {
     controller: RwLock<Option<(String, i64)>>,
     /// The steered device and the settings of this computer it last took, so only changes go after the first time.
     followed: Mutex<Option<(String, Map<String, Value>)>>,
-    /// When /settings may be asked of the steered phone again: a phone that
-    /// turned a set away or couldn't be reached keeps the set owed, but not so
-    /// owed that every answered poll asks for it again.
-    settings_quiet_until: Mutex<i64>,
+    /// When each phone may be asked for /settings again: a phone that turned
+    /// a set away or couldn't be reached keeps the set owed, but not so owed
+    /// that every answered poll asks for it again. Kept per phone, so one
+    /// phone's wait never holds back another's first set — and a failure of
+    /// one that lands late never writes another's.
+    settings_quiet_until: Mutex<HashMap<String, i64>>,
     /// Names each steering choice, moved on by every publish and every end: a
     /// handoff in flight checks it before committing, so an older handoff can
     /// never overwrite a newer choice that arrived while its play was out.
@@ -595,7 +597,7 @@ impl LinkHub {
             revision: AtomicI64::new(now_ms()),
             controller: RwLock::new(None),
             followed: Mutex::new(None),
-            settings_quiet_until: Mutex::new(0),
+            settings_quiet_until: Mutex::new(HashMap::new()),
             steer_gen: AtomicI64::new(0),
             offers: AtomicU64::new(0),
             verifier: Mutex::new(auth::Verifier::default()),
@@ -2412,10 +2414,20 @@ impl LinkHub {
     /// first time and then only what changed since it last took them.
     pub async fn follow_settings(&self) {
         let Some(target) = self.remote.read().unwrap().as_ref().filter(|r| r.reachable).map(|r| r.id.clone()) else { return };
-        // A failed ask is given its quiet moment, so a phone that can't take
-        // the set isn't asked for it on every answered poll that follows.
-        if now_ms() < *self.settings_quiet_until.lock().unwrap() {
-            return;
+        // A failed ask is given its quiet moment — and only the phone that
+        // failed keeps it, so steering to another phone takes its settings at
+        // once rather than behind the first one's wait.
+        {
+            let mut quiet = self.settings_quiet_until.lock().unwrap();
+            match quiet.get(&target).copied() {
+                Some(until) if now_ms() < until => return,
+                // The wait has passed: the entry goes now, so the map never
+                // holds a phone's wait longer than it stands.
+                Some(_) => {
+                    quiet.remove(&target);
+                }
+                None => {}
+            }
         }
         let now = follow::values(&self.settings.read().unwrap());
         // What changed is worked out under the lock, which is let go before the call goes out.
@@ -2431,18 +2443,23 @@ impl LinkHub {
             // so a later poll that can sign takes them.
             Err(e) if e == SIGNING_FAILED => {}
             // Taken: the phone's own set is recorded, so only what changes
-            // after this goes again — and the quiet moment, if one was set, is
-            // over: the phone takes them after all.
+            // after this goes again — and its quiet moment, if it had one, is
+            // over. Only its own: another phone's wait is not this call's to end.
             Ok(_) => {
-                *self.settings_quiet_until.lock().unwrap() = 0;
+                self.settings_quiet_until.lock().unwrap().remove(&target);
                 *self.followed.lock().unwrap() = Some((target, now));
             }
             // A phone with no /settings of its own (an older one) is asked
             // again only once in a while — an update may teach it — and one
             // that couldn't be reached keeps the set owed and is asked again
-            // sooner.
-            Err(e) if e.ends_with("(404)") => *self.settings_quiet_until.lock().unwrap() = now_ms() + SETTINGS_UNHEARD_MS,
-            Err(_) => *self.settings_quiet_until.lock().unwrap() = now_ms() + SETTINGS_UNREACHED_MS,
+            // sooner. The wait is written under the phone it belongs to, so a
+            // late failure of another steered before lands nowhere near it.
+            Err(e) if e.ends_with("(404)") => {
+                self.settings_quiet_until.lock().unwrap().insert(target.clone(), now_ms() + SETTINGS_UNHEARD_MS);
+            }
+            Err(_) => {
+                self.settings_quiet_until.lock().unwrap().insert(target.clone(), now_ms() + SETTINGS_UNREACHED_MS);
+            }
         }
     }
 
