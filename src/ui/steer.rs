@@ -32,10 +32,12 @@ pub(crate) struct Steer {
     /// land in that window wait here with it, sent only once the phone has
     /// taken the list — a refusal never hears them.
     remote_fill_pending: Option<PendingOffer>,
-    /// The volume this side last asked the phone for, with when: the wheel and
-    /// the mute turn from it, so a second turn before the phone's next say
-    /// starts where the first ended rather than where the phone last was.
-    volume_pending: Option<(f32, i64)>,
+    /// The volume this side last asked the phone for, with which phone it was
+    /// and when: the wheel and the mute turn from it, so a second turn before
+    /// the phone's next say starts where the first ended rather than where
+    /// the phone last was. The phone is part of it, so steering moving to
+    /// another one ends the hold — that phone's own say is the level there.
+    volume_pending: Option<(String, f32, i64)>,
 }
 
 /// A list on its way to the phone, with the pages that arrived while it
@@ -128,12 +130,13 @@ impl App {
             return;
         }
         // The phone's say of its volume settles the level this side asked for:
-        // equal is the ask landing, so the pending is done. A say that differs
-        // from the one before while nothing was asked means it moved on its
-        // own, and its own level is what the next turn starts from.
+        // equal is the ask landing, so the pending is done — and only the
+        // phone it was asked of can answer it. A say that differs from the
+        // one before while nothing was asked means it moved on its own, and
+        // its own level is what the next turn starts from.
         if let Some(steer) = self.steer.as_mut() {
             if let Some(now) = remote.volume
-                && steer.volume_pending.is_some_and(|(level, _)| level == now)
+                && steer.volume_pending.as_ref().is_some_and(|(id, level, _)| *id == remote.id && *level == now)
             {
                 steer.volume_pending = None;
             }
@@ -266,21 +269,29 @@ impl App {
     /// steered or one too old to say its volume.
     pub(super) fn steer_volume_now(&self) -> Option<f32> {
         let steer = self.steer.as_ref()?;
+        let view = self.connect.link.remote_view();
         // The pending only holds as long as a poll or two would take to hear it
-        // back: past that, the phone's say is the fresher one.
+        // back: past that, the phone's say is the fresher one. And only the phone
+        // it was asked of owes it: steering moved on to another phone means that
+        // one's own say is the level, not the holdover of the one before it.
         steer
             .volume_pending
-            .filter(|&(_, at)| (unix_ms() - at).abs() <= VOLUME_PENDING_MS)
-            .map(|(level, _)| level)
-            .or_else(|| self.connect.link.remote_view().and_then(|r| r.volume))
+            .as_ref()
+            .filter(|(id, _, at)| (unix_ms() - at).abs() <= VOLUME_PENDING_MS && view.as_ref().is_some_and(|r| &r.id == id))
+            .map(|(_, level, _)| *level)
+            .or_else(|| view.and_then(|r| r.volume))
     }
 
-    /// A volume asked of the steered phone, remembered so the next turn starts
-    /// from it rather than from the phone's last say, which hasn't heard the
-    /// first turn yet.
+    /// A volume asked of the steered phone, remembered with the phone so the
+    /// next turn starts from it rather than from the phone's last say, which
+    /// hasn't heard the first turn yet — and so it can't stand in for a
+    /// different phone's say after steering moves.
     pub(super) fn steer_volume_sent(&mut self, level: f32) {
+        let phone = self.connect.link.remote_view().map(|r| r.id.clone());
         if let Some(steer) = self.steer.as_mut() {
-            steer.volume_pending = Some((level, unix_ms()));
+            if let Some(id) = phone {
+                steer.volume_pending = Some((id, level, unix_ms()));
+            }
         }
     }
 
