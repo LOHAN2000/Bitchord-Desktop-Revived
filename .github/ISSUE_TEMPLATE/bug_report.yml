@@ -28,8 +28,8 @@ body:
     id: version
     attributes:
       label: bitchord version
-      description: Under Settings › About. Please check it still happens on the latest release.
-      placeholder: "0.2.34"
+      description: Under Settings › About, where Copy copies it. Please check it still happens on the latest release.
+      placeholder: "2.0.2"
     validations:
       required: true
   - type: dropdown
@@ -68,6 +68,8 @@ body:
       label: Log
       description: |
         Paste the part of `bitchord.log` from around when it happened. If you've restarted the app since, it's in `bitchord.prev.log` instead. Have a look through it before posting and take out anything you'd rather keep private.
+
+        Settings › About › Log files › Open opens the folder they're in. In versions without it:
 
         - Windows: `%APPDATA%\bitchord\data`
         - macOS: `~/Library/Application Support/bitchord`

@@ -2220,7 +2220,7 @@ fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
             settings_section(ui, "Network", None, None, |ui| network(app, ui));
             super::storage::settings_section(app, ui);
             // Last, as most apps keep it.
-            settings_about(ui);
+            settings_about(app, ui);
         }
         SettingsTab::Shortcuts => {
             if filter_show(ui, "Keyboard shortcuts keys hotkeys shortcuts combo") {
@@ -3304,8 +3304,47 @@ fn settings_updates(app: &mut App, ui: &mut Ui) {
 /// Settings › General › About: where this app comes from. Most of it — the playback
 /// engine, the UI, the jam sync, the installers — is ytm-rs's code, and the credit
 /// for that belongs with ytm-rs. The README's Acknowledgements has the whole list.
-fn settings_about(ui: &mut Ui) {
+fn settings_about(app: &mut App, ui: &mut Ui) {
     settings_section(ui, "About", None, None, |ui| {
+        // Text can't be selected in the app: the version for a bug report is copied
+        // with the button, or a double-click on the row.
+        let version = crate::update::current_version();
+        // The row only senses hover, so it's no extra Tab stop: the pill is the one for
+        // the keyboard and screen readers.
+        let (mut copy, mut on_pill) = (false, false);
+        let row = setting_row_response(ui, &format!("BitChord {version}"), Some("The version, for a bug report. A fast, native YouTube Music desktop app — rebuilt in Rust."), 210.0, |ui| {
+            let p = pill(ui, "Copy", Some(theme::icon::COPY), false);
+            (copy, on_pill) = (p.clicked(), p.contains_pointer());
+        });
+        let twice = row.filter(|r| r.contains_pointer() && !on_pill).is_some_and(|r| {
+            r.on_hover_text("Double-click to copy the version");
+            let (click, double, now) = ui.input(|i| {
+                let p = &i.pointer;
+                (p.primary_clicked(), p.button_double_clicked(egui::PointerButton::Primary), i.time)
+            });
+            let delay = ui.ctx().options(|o| o.input_options.max_double_click_delay);
+            // Both clicks have to land on the row: a first click that closed a popup over it doesn't count.
+            let id = egui::Id::unique("about-version-click");
+            let last = ui.data_mut(|d| {
+                let last = d.get_temp::<f64>(id);
+                if click {
+                    d.insert_temp(id, now);
+                }
+                last
+            });
+            click && double && last.is_some_and(|t| now - t <= delay)
+        });
+        if copy || twice {
+            ui.ctx().copy_text(version);
+            app.toast("Version copied");
+        }
+        divider(ui);
+        setting_row(ui, "Log files", Some("This run's bitchord.log and the last run's bitchord.prev.log, to attach to a bug report."), |ui| {
+            if pill(ui, "Open", Some(theme::icon::FOLDER_OPEN), false).clicked() {
+                crate::downloads::open_dir(&crate::data_dir());
+            }
+        });
+        divider(ui);
         about_row(ui, "A fork of ytm-rs", "By grapedjuice — most of the code this app runs, from playback to the installers, comes from ytm-rs.", "github.com/grapedjuice/ytm-rs", "https://github.com/grapedjuice/ytm-rs");
         divider(ui);
         about_row(ui, "It continues BitChord-PC-Continued", "By jackychan4891 — in the style of the BitChord Android app by kushagrasinghx, which made the icon and hosts the Listen Together relay.", "github.com/jackychan4891/BitChord-PC-Continued", "https://github.com/jackychan4891/BitChord-PC-Continued");
@@ -4560,9 +4599,17 @@ pub(super) fn setting_row_wide(ui: &mut Ui, title: &str, desc: Option<&str>, con
     setting_row_shown(ui, title, desc, control_w, control);
 }
 
+/// A settings row, and its hover response; `None` when a search leaves it out.
+fn setting_row_response(ui: &mut Ui, title: &str, desc: Option<&str>, control_w: f32, control: impl FnOnce(&mut Ui)) -> Option<egui::Response> {
+    if !filter_show(ui, &format!("{title} {}", desc.unwrap_or_default())) {
+        return None;
+    }
+    setting_row_shown(ui, title, desc, control_w, control)
+}
+
 /// The row itself, without the filter check: for a block that's gated as one unit — a row
 /// and the widgets that belong to it show together or not at all.
-fn setting_row_shown(ui: &mut Ui, title: &str, desc: Option<&str>, control_w: f32, control: impl FnOnce(&mut Ui)) {
+fn setting_row_shown(ui: &mut Ui, title: &str, desc: Option<&str>, control_w: f32, control: impl FnOnce(&mut Ui)) -> Option<egui::Response> {
     let w = ui.available_width();
     let text_w = (w - control_w - 20.0).max(200.0);
     let title_g = widgets::galley(ui, title, theme::semibold(14.5), theme::text(), text_w);
@@ -4570,7 +4617,7 @@ fn setting_row_shown(ui: &mut Ui, title: &str, desc: Option<&str>, control_w: f3
     let desc_g = desc.map(|d| widgets::galley_wrapped(ui, d, theme::regular(12.5), theme::text_dim(), text_w, 3 * (1 + d.matches('\n').count())));
     let text_h = title_g.size().y + desc_g.as_ref().map_or(0.0, |g| g.size().y + 3.0);
     let h = (text_h + 26.0).max(58.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    let (rect, row) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     let fade = if ui.is_enabled() { 1.0 } else { 0.45 };
     let top = rect.center().y - text_h / 2.0;
     let title_pos = pos2(rect.left(), top);
@@ -4582,6 +4629,7 @@ fn setting_row_shown(ui: &mut Ui, title: &str, desc: Option<&str>, control_w: f3
     let ctl = Rect::from_min_max(pos2(rect.left() + text_w + 20.0, rect.top()), rect.max);
     let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(ctl).layout(egui::Layout::right_to_left(egui::Align::Center)));
     control(&mut cui);
+    Some(row)
 }
 
 pub(super) fn divider(ui: &mut Ui) {

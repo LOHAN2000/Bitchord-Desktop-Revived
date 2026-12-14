@@ -148,8 +148,19 @@ pub fn pick_folder(ctx: &egui::Context) {
 pub fn open_folder() {
     let dir = folder();
     let _ = std::fs::create_dir_all(&dir);
+    open_dir(&dir);
+}
+
+/// Open a folder in the file manager.
+pub fn open_dir(dir: &Path) {
+    // Quoted: unquoted, explorer reads a comma in it as the end of the folder. Re-collected
+    // so no trailing separator can escape the closing quote back into explorer's parsing.
     #[cfg(windows)]
-    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+    {
+        use std::os::windows::process::CommandExt;
+        let dir: PathBuf = dir.components().collect();
+        let _ = std::process::Command::new("explorer").raw_arg(format!("\"{}\"", dir.display())).spawn();
+    }
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg(dir).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
