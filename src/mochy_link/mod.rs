@@ -1686,24 +1686,32 @@ impl LinkHub {
     }
 
     async fn pair_inner(self: &Arc<Self>, peer_id: Option<String>, address: Option<String>, code: String) -> Result<DeviceView, String> {
-        let peer = match (peer_id, address) {
+        // Every place the device's id answers, not just the row the page
+        // shows: one that moved and renamed sits in the cache under both its
+        // names until the old record expires, and the address that answers
+        // is often only the newer one.
+        let candidates: Vec<Peer> = match (peer_id, address) {
             (Some(id), _) => {
                 let gw_match = self.gateway_peer.read().unwrap().as_ref().filter(|p| p.id == id).cloned();
-                self.mdns
-                    .find(PAIR_SERVICE, &id)
-                    .or(gw_match)
-                    .ok_or("That device stopped pairing. Open its pairing screen again.")?
+                let mut found = self.mdns.endpoints(PAIR_SERVICE, &id);
+                if let Some(gw) = gw_match.filter(|gw| !found.iter().any(|p| p.host == gw.host && p.port == gw.port)) {
+                    found.push(gw);
+                }
+                if found.is_empty() {
+                    return Err("That device stopped pairing. Open its pairing screen again.".into());
+                }
+                found
             }
-            (None, Some(address)) => self.peer_at(&address).await?,
+            (None, Some(address)) => vec![self.peer_at(&address).await?],
             _ => return Err("Pick a device or type its address".into()),
         };
-        if peer.kind == "tv" {
+        if candidates[0].kind == "tv" {
             return Err("A TV pairs with a phone. Pair this computer with your phone instead.".into());
         }
         let link_port = self.ensure_server().await;
         {
             let store = self.store.read().unwrap();
-            if store.devices.len() >= MAX_DEVICES && !store.devices.iter().any(|d| d.id == peer.id) {
+            if store.devices.len() >= MAX_DEVICES && !store.devices.iter().any(|d| d.id == candidates[0].id) {
                 return Err("This computer already has 10 devices".into());
             }
         }
@@ -1711,23 +1719,37 @@ impl LinkHub {
         // is worked out from the two halves and the code.
         let (private, public) = auth::new_key_pair().ok_or("Couldn't get ready to pair. Try again.")?;
         let name = self.name();
-        let response = self
-            .client
-            .post(format!("{}/pair", base_url(&peer.host, peer.port)))
-            .json(&json!({
-                "code": code.trim(),
-                "phoneId": self.me,
-                "phoneName": name,
-                "kind": KIND,
-                "userName": "",
-                "hasAvatar": false,
-                "port": link_port,
-                "pub": public,
-                "protocol": PROTOCOL,
-            }))
-            .send()
-            .await
-            .map_err(|_| format!("Couldn't reach {}", peer.name))?;
+        let body = json!({
+            "code": code.trim(),
+            "phoneId": self.me,
+            "phoneName": name,
+            "kind": KIND,
+            "userName": "",
+            "hasAvatar": false,
+            "port": link_port,
+            "pub": public,
+            "protocol": PROTOCOL,
+        });
+        // The first endpoint that answers says yes or no itself; a row that
+        // can't be reached gives way to the next, so a stale advert doesn't
+        // end the pairing while a live one would have taken it.
+        let mut answered = None;
+        for peer in &candidates {
+            match self
+                .client
+                .post(format!("{}/pair", base_url(&peer.host, peer.port)))
+                .json(&body)
+                .send()
+                .await
+            {
+                Ok(response) => {
+                    answered = Some((peer, response));
+                    break;
+                }
+                Err(_) => continue,
+            }
+        }
+        let (peer, response) = answered.ok_or_else(|| format!("Couldn't reach {}", candidates[0].name))?;
         let status = response.status().as_u16();
         let text = response.text().await.unwrap_or_default();
         match status {
@@ -1875,7 +1897,11 @@ impl LinkHub {
         if let Some(host) = &device.host {
             targets.push((host.clone(), port_hint));
         }
-        if let Some(found) = self.mdns.find(PHONE_SERVICE, id) {
+        // Every place the phone's id was heard, not just the one row the page
+        // shows: one that moved and renamed sits in the cache under both its
+        // names until its old record expires, and the address that answers is
+        // often only the newer row.
+        for found in self.mdns.endpoints(PHONE_SERVICE, id) {
             if !targets.iter().any(|(h, p)| *h == found.host && *p == found.port) {
                 targets.push((found.host, found.port));
             }

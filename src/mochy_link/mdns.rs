@@ -126,8 +126,18 @@ impl Mdns {
         list
     }
 
-    pub fn find(&self, service: &str, id: &str) -> Option<Peer> {
-        self.peers(service).into_iter().find(|p| p.id == id)
+    /// Every place a device's id was heard answering, one row per advert: the
+    /// same device that moved and renamed can sit in the cache under both its
+    /// names until its old record expires, and where [`Self::peers`] keeps
+    /// one row per id for the page, a call that has to reach the device tries
+    /// each of these until one answers.
+    pub fn endpoints(&self, service: &str, id: &str) -> Vec<Peer> {
+        let all = self.found.lock().unwrap();
+        let mut list: Vec<Peer> = all.get(service).map(|m| m.values().filter(|p| p.id == id).cloned().collect()).unwrap_or_default();
+        // The page's order, name first, so the first row tried is the one the
+        // list shows wherever the two agree.
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        list
     }
 
     /// Puts this computer on the Wi-Fi under a service type until `withdraw` is called.
