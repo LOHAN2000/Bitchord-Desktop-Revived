@@ -312,7 +312,11 @@ async fn write_response(socket: &mut TcpStream, response: Response, is_head: boo
                     let want = (buffer.len() as u64).min(left) as usize;
                     let n = file.read(&mut buffer[..want]).await?;
                     if n == 0 {
-                        break;
+                        // The file shrank after it was measured, or the range
+                        // runs past its end: the send stops here rather than
+                        // close over a body shorter than the length it
+                        // promised, which the player would take for whole.
+                        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the file ended before its declared length"));
                     }
                     // A player that went away gets no more of the file: the
                     // first failed write ends the response, so the socket and
