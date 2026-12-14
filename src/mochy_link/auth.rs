@@ -163,9 +163,13 @@ impl Verifier {
         // sweep runs over the whole queue, not just its front — a call whose
         // time runs ahead of this clock can sit at the front while the ones
         // behind it expire, so the front alone never says what is still live.
+        // Only the past edge of the window drops an entry: a time ahead of
+        // this clock may yet be lived through (a clock stepped back would
+        // otherwise forget a nonce whose copy passes again once it steps
+        // forward), and one exactly at the edge can still be a copy.
         let mut keep = VecDeque::with_capacity(self.order.len());
         while let Some((nonce, at)) = self.order.pop_front() {
-            if now.abs_diff(at) > WINDOW_MS.unsigned_abs() {
+            if now.saturating_sub(at) > WINDOW_MS {
                 self.seen.remove(&nonce);
             } else {
                 keep.push_back((nonce, at));
@@ -284,6 +288,30 @@ mod tests {
             let req = request("GET", "/hello", &[], &[(HEADER, &auth)], b"");
             assert_eq!(Verifier::default().verify(&req, |_| Some("secret".into())), Err(Refusal::Clock));
         }
+    }
+
+    #[test]
+    fn the_sweep_only_forgets_what_the_window_has_passed() {
+        // A clock stepped back leaves a kept entry's time looking far ahead;
+        // the sweep must not forget it, or the same call could pass again
+        // once the clock steps forward and its copy would be let in. Only an
+        // entry the window has fully gone past — further behind than it —
+        // goes; the others keep a margin around the edge, since the sweep
+        // runs on this clock's own reading and the test's is a moment older.
+        let mut verifier = Verifier::default();
+        let late = now_ms() - WINDOW_MS - 60_000;
+        let near_edge = now_ms() - WINDOW_MS + 5_000;
+        let ahead = now_ms() + WINDOW_MS + 60_000;
+        for (name, at) in [("phone:late", late), ("phone:near", near_edge), ("phone:ahead", ahead)] {
+            verifier.seen.insert(name.into());
+            verifier.order.push_back((name.into(), at));
+        }
+        let auth = header("phone", "secret", "GET", "http://10.0.0.2:47801/hello", b"", 0).unwrap();
+        let req = request("GET", "/hello", &[], &[(HEADER, &auth)], b"");
+        assert_eq!(verifier.verify(&req, |_| Some("secret".into())), Ok("phone".into()));
+        assert!(!verifier.seen.contains("phone:late"));
+        assert!(verifier.seen.contains("phone:near"));
+        assert!(verifier.seen.contains("phone:ahead"));
     }
 
     #[test]
