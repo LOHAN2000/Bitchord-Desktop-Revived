@@ -31,11 +31,22 @@ pub(crate) struct Steer {
     /// The same list while the phone is still being offered it: the pages that
     /// land in that window wait here with it, sent only once the phone has
     /// taken the list — a refusal never hears them.
-    remote_fill_pending: Option<(QueueFill, Vec<(Vec<Track>, bool)>)>,
+    remote_fill_pending: Option<PendingOffer>,
     /// The volume this side last asked the phone for, with when: the wheel and
     /// the mute turn from it, so a second turn before the phone's next say
     /// starts where the first ended rather than where the phone last was.
     volume_pending: Option<(f32, i64)>,
+}
+
+/// A list on its way to the phone, with the pages that arrived while it
+/// travelled: they go over only when the answer that comes back names this
+/// very offer, so an earlier pick's late answer can neither send them nor
+/// drop the ones a newer pick is holding.
+struct PendingOffer {
+    fill: QueueFill,
+    held: Vec<(Vec<Track>, bool)>,
+    offer: u64,
+    phone: String,
 }
 
 /// Where a playlist's next page goes while the player shows a phone.
@@ -178,14 +189,14 @@ impl App {
             steer.queue.fill_from(id, load, page.to_vec(), more, playing_it);
             to = SteerPage::Saved;
         }
-        if let Some((pending, held)) = steer.remote_fill_pending.as_mut()
-            && pending.id == id
-            && pending.load == load
+        if let Some(pending) = steer.remote_fill_pending.as_mut()
+            && pending.fill.id == id
+            && pending.fill.load == load
         {
             // The phone is still being offered this list: the page waits with
             // it, so a phone that turns the list away never hears the page for
             // a queue it never took.
-            held.push((page.to_vec(), more));
+            pending.held.push((page.to_vec(), more));
             return SteerPage::Held;
         }
         if steer.remote_fill.as_ref().is_some_and(|f| f.id == id && f.load == load) {
@@ -211,10 +222,18 @@ impl App {
     /// pages hold until the phone has taken the list.
     pub(super) fn play_remote(&mut self, tracks: Vec<Track>, index: usize, fill: Option<QueueFill>) {
         self.drop_pending_play();
+        let offer = self.connect.link.remote_play_async(tracks, index, 0.0, "play");
         if let Some(steer) = self.steer.as_mut() {
-            steer.remote_fill_pending = fill.map(|fill| (fill, Vec::new()));
+            // The list being replaced retires here: while the new pick's play
+            // is still out, its pages must not follow the old list onto a
+            // queue the phone may not have taken yet.
+            steer.remote_fill = None;
+            if let (Some(fill), Some((offer, phone))) = (fill, offer) {
+                steer.remote_fill_pending = Some(PendingOffer { fill, held: Vec::new(), offer, phone });
+            } else {
+                steer.remote_fill_pending = None;
+            }
         }
-        self.connect.link.remote_play_async(tracks, index, 0.0, "play");
     }
 
     /// The phone's answer to a list this screen offered it: taken, and the
@@ -222,22 +241,23 @@ impl App {
     /// (or closed, when the last of them already waited) — or turned away, and
     /// the waiting pages are retired with the fill that would have carried
     /// them, never sent on to whatever the phone had before.
-    pub(super) fn steer_play_answered(&mut self, ok: bool) {
+    pub(super) fn steer_play_answered(&mut self, offer: u64, phone: &str, ok: bool) {
         let Some(steer) = self.steer.as_mut() else { return };
-        let pending = steer.remote_fill_pending.take();
+        // Only the fill this very offer was made for settles on its answer: an
+        // earlier pick's answer arriving late — taken or turned away — can
+        // neither send a newer pick's held pages nor drop them.
+        let Some(pending) = steer.remote_fill_pending.take_if(|p| p.offer == offer && p.phone == phone) else {
+            return;
+        };
         if !ok {
             return;
         }
-        let mut fill = None;
-        if let Some((taken, held)) = pending {
-            // The last page already waited: the fill is done, and stays closed.
-            let done = held.last().is_some_and(|(_, more)| !more);
-            for (tracks, _) in held {
-                self.connect.link.remote_play_async(tracks, 0, 0.0, "queue");
-            }
-            fill = (!done).then_some(taken);
+        // The last page already waited: the fill is done, and stays closed.
+        let done = pending.held.last().is_some_and(|(_, more)| !more);
+        for (tracks, _) in pending.held {
+            self.connect.link.remote_play_async(tracks, 0, 0.0, "queue");
         }
-        steer.remote_fill = fill;
+        steer.remote_fill = (!done).then_some(pending.fill);
     }
 
     /// The volume the wheel and the mute turn from while a phone is steered:

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -88,10 +88,12 @@ pub enum LinkEvent {
     Settings(follow::FollowSettings),
     Paired { name: String },
     Toast { message: String },
-    /// A list offered to the steered phone was taken (true) or turned away
-    /// (false): the later pages of a playlist still loading here follow it
-    /// only once the phone has the list they belong to.
-    RemotePlay(bool),
+    /// A list offered to the steered phone was taken (`true`) or turned away
+    /// (`false`), naming the offer it answers: the later pages of a playlist
+    /// still loading here follow it only once the phone has the list they
+    /// belong to, and an answer settles only the fill its own offer was made
+    /// for — never the one a newer pick is waiting on.
+    RemotePlay { offer: u64, phone: String, ok: bool },
     /// A paired phone answers this computer but hasn't called it in a while: on
     /// Windows that's the firewall turning its calls away, and the app checks
     /// and repairs it when this arrives.
@@ -349,6 +351,9 @@ pub struct LinkHub {
     /// handoff in flight checks it before committing, so an older handoff can
     /// never overwrite a newer choice that arrived while its play was out.
     steer_gen: AtomicI64,
+    /// Names each list offered to the steered phone, so a late answer settles
+    /// only the pages of the pick it was the answer to.
+    offers: AtomicU64,
     verifier: Mutex<auth::Verifier>,
     /// How far each device's clock runs ahead of this one's, learned when it turned a call away for the time.
     skews: Mutex<HashMap<String, i64>>,
@@ -592,6 +597,7 @@ impl LinkHub {
             followed: Mutex::new(None),
             settings_quiet_until: Mutex::new(0),
             steer_gen: AtomicI64::new(0),
+            offers: AtomicU64::new(0),
             verifier: Mutex::new(auth::Verifier::default()),
             skews: Mutex::new(HashMap::new()),
             strikes: Mutex::new(HashMap::new()),
@@ -2307,21 +2313,36 @@ impl LinkHub {
 
     /// A queue picked here plays on the steered device instead; the hub's own
     /// thread sends it, windowed the way the phone takes it. Bound to the phone
-    /// it was picked for, and a refusal is said on the screen.
-    pub fn remote_play_async(self: &Arc<Self>, songs: Vec<Track>, index: usize, position: f64, mode: &'static str) {
-        let Some(runtime) = self.runtime.get().cloned() else { return };
-        let Some(target) = self.remote_target() else { return };
+    /// it was picked for, and a refusal is said on the screen. The name of
+    /// the offer and the phone it was made to come back, so the fill waiting
+    /// on this very offer can tell its own answer from an earlier pick's.
+    pub fn remote_play_async(self: &Arc<Self>, songs: Vec<Track>, index: usize, position: f64, mode: &'static str) -> Option<(u64, String)> {
+        let Some(runtime) = self.runtime.get().cloned() else { return None };
+        let Some(target) = self.remote_target() else { return None };
+        // The offer is named before it goes out: whichever answer comes back
+        // settles only the fill that waited on this number.
+        let offer = self.offers.fetch_add(1, Ordering::Relaxed) + 1;
         let hub = self.clone();
+        // The id comes back before the task even runs: the fill that waits on
+        // this offer is named with it, and the event the task emits is drained
+        // only after the frame that named the fill has ended.
+        let phone = target.0.clone();
         runtime.spawn(async move {
             if !hub.steering(&target.0) {
+                // The phone it was picked for isn't the one steered any more:
+                // the offer is refused rather than left unanswered, so the
+                // pages waiting on it are retired with it.
+                if mode == "play" {
+                    hub.emit(LinkEvent::RemotePlay { offer, phone: target.0.clone(), ok: false });
+                }
                 return;
             }
-            match hub.remote_play(target, songs, index, position, mode, None).await {
+            match hub.remote_play(target.clone(), songs, index, position, mode, None).await {
                 Ok(()) => {
                     // Only a replacement says so: a page joining the phone's
                     // queue is its own operation and needs no word.
                     if mode == "play" {
-                        hub.emit(LinkEvent::RemotePlay(true));
+                        hub.emit(LinkEvent::RemotePlay { offer, phone: target.0, ok: true });
                     }
                 }
                 Err(message) => {
@@ -2329,12 +2350,13 @@ impl LinkHub {
                     // playlist still loading here for it — they must not land
                     // on whatever the phone had before through /queue.
                     if mode == "play" {
-                        hub.emit(LinkEvent::RemotePlay(false));
+                        hub.emit(LinkEvent::RemotePlay { offer, phone: target.0, ok: false });
                     }
                     hub.emit(LinkEvent::Toast { message });
                 }
             }
         });
+        Some((offer, phone))
     }
 
     async fn poll_remote(&self) {
