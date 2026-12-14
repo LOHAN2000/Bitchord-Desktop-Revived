@@ -2491,19 +2491,28 @@ impl LinkHub {
         let Some(name) = self.store.read().unwrap().devices.iter().find(|d| d.id == id).map(|d| d.name.clone()) else { return };
         let hub = self.clone();
         let id = id.to_owned();
+        // The turn is taken at the click, not when the task runs: a pick or a
+        // stop made in between moves the number past it, so the handoff stands
+        // down over that choice rather than taking a newer turn after it.
+        let turn = self.steer_gen.fetch_add(1, Ordering::Relaxed) + 1;
         runtime.spawn(async move {
             if songs.is_empty() {
                 // Nothing to hand over: only steering begins, as before.
-                if let Err(message) = hub.remote_start(&id).await {
-                    hub.emit(LinkEvent::Toast { message });
+                match hub.remote_start_at(turn, &id).await {
+                    Err(message) if message == SUPERSEDED => {}
+                    // The start's own poll waits on the phone: whatever moved
+                    // steering while it did also moved the turn, and the
+                    // result that comes back answers that choice, not this
+                    // handoff — so it says nothing over it.
+                    Err(message) => {
+                        if hub.steer_gen.load(Ordering::Relaxed) == turn {
+                            hub.emit(LinkEvent::Toast { message });
+                        }
+                    }
+                    Ok(_) => {}
                 }
                 return;
             }
-            // This handoff takes the steering turn: anything that moves steering
-            // from here on — another handoff, a pick on the page, steering stopped
-            // — moves the number past it, and the handoff commits nothing over
-            // that choice once its own play has landed.
-            let turn = hub.steer_gen.fetch_add(1, Ordering::Relaxed) + 1;
             // The play goes out before steering is published, so a refusal lands
             // with the desktop untouched: its playback was never paused and its
             // queue never set aside for a phone that wouldn't take them. The
@@ -2519,8 +2528,21 @@ impl LinkHub {
             // over.
             match hub.remote_start_at(turn, &id).await {
                 Err(message) if message == SUPERSEDED => {}
-                Err(message) => hub.emit(LinkEvent::Toast { message }),
-                Ok(_) => hub.emit(LinkEvent::Toast { message: format!("Playing on {name}.") }),
+                // The poll inside the start waits on the phone: a newer pick
+                // or a stop that landed while it did moved the turn, and the
+                // result that comes back then belongs to that choice — the
+                // handoff neither toasts its success over it nor repeats its
+                // stop as if it were a failure.
+                Err(message) => {
+                    if hub.steer_gen.load(Ordering::Relaxed) == turn {
+                        hub.emit(LinkEvent::Toast { message });
+                    }
+                }
+                Ok(_) => {
+                    if hub.steer_gen.load(Ordering::Relaxed) == turn {
+                        hub.emit(LinkEvent::Toast { message: format!("Playing on {name}.") });
+                    }
+                }
             }
         });
     }
