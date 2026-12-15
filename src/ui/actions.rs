@@ -533,12 +533,15 @@ impl App {
                 // the sheet closes once nothing is being typed into. The box's own Esc
                 // clears it only while it holds the focus, so a search left standing —
                 // after a click somewhere else, say — clears before the sheet does.
+                // Whichever way the sheet takes the press, it's taken: the bar over the
+                // page would otherwise read the same Esc and drop the selection too.
                 if !ctx.text_edit_focused() {
                     if self.settings_search.trim().is_empty() {
                         self.settings_open = false;
                     } else {
                         self.settings_search.clear();
                     }
+                    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
                 }
             } else {
                 self.np_open = false;
