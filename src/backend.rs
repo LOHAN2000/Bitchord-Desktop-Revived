@@ -2508,6 +2508,7 @@ impl Backend {
                         let _ = tx.send(Resp::AudioInfo { generation, info });
                     }
                     wake();
+                    let decoder = decoder.with_loudness(&shared2, audio.clone());
                     audio.send(AudioCmd::Start { generation, decoder, shared: shared2, at });
                     // Skipped past before it started: that one doesn't count.
                     if let Some((this, id)) = report.filter(|_| audio.status.wanted_gen.load(Ordering::Relaxed) == generation) {
@@ -2608,7 +2609,7 @@ impl Backend {
             if !still_staged() {
                 return Ok(());
             }
-            slot.replace(StagedTrack::new(generation, video_id, shared.clone(), backup_revision))
+            slot.replace(StagedTrack::new(generation, video_id.clone(), shared.clone(), backup_revision))
         };
         if let Some(old) = old
             && !Arc::ptr_eq(&old.shared, &shared)
@@ -2644,6 +2645,7 @@ impl Backend {
                         info
                     });
                     let metadata = Box::new(crate::audio::GaplessMetadata { song, stats, info });
+                    let decoder = decoder.with_loudness(&shared2, this.audio.clone());
                     let tempo = Box::new(crate::audio::tempo::Tempo::new(decoder, this.audio.status.speed_arc(), std::time::Duration::ZERO, song_ms.clone()));
                     if shared2.warm_head(std::time::Duration::from_secs(1)) && valid() {
                         this.audio.send(AudioCmd::QueueNext { after, generation, tempo, song_ms, shared: shared2, fallback_duration_ms, metadata });
@@ -3669,7 +3671,15 @@ impl Backend {
             log::info!("{video_id}: upgrading from {:?}", source);
         }
 
-        let (source, s) = (source, stream_res);
+        let (source, mut s) = (source, stream_res);
+        let previous_loudness = self.current.lock().unwrap().as_ref()
+            .filter(|(id, _)| id == &video_id)
+            .and_then(|(_, playing)| playing.normalization_loudness());
+        let loudness = upgrade_loudness(s.loudness_db, previous_loudness);
+        if s.loudness_db.is_none() && loudness.is_some() {
+            log::info!("{video_id}: carrying forward estimated loudness {:?} dB for the same-song upgrade", loudness);
+        }
+        s.loudness_db = loudness;
         let shared = if let Some(data) = s.data {
             Shared::from_bytes_with_format(data, s.duration_ms, s.loudness_db, s.format.clone(), s.info.clone())
         } else {
@@ -3764,6 +3774,7 @@ impl Backend {
             let _ = self.tx.send(Resp::AudioInfo { generation, info });
         }
         let _ = self.tx.send(Resp::StreamStats { generation, stats: stream::Stats::of(&shared, &decoder) });
+        let decoder = decoder.with_loudness(&shared, self.audio.clone());
         self.audio.send(AudioCmd::Upgrade {
             generation,
             decoder,
@@ -3959,6 +3970,10 @@ impl Source {
     }
 }
 
+fn upgrade_loudness(new: Option<f32>, previous: Option<f32>) -> Option<f32> {
+    new.filter(|v| v.is_finite()).or_else(|| previous.filter(|v| v.is_finite()))
+}
+
 async fn playback_decoder(shared: Arc<Shared>, at: std::time::Duration) -> anyhow::Result<crate::audio::TrackDecoder> {
     // Reading the container header blocks on the download. Mid-song starts
     // also need the seekable decoder, which waits for every fragment header.
@@ -4076,7 +4091,7 @@ impl ResolvedStream {
     /// A buffer laid out for this stream. `head_only`: a prefetch's.
     fn buffer(&self, head_only: bool) -> Arc<Shared> {
         match (&self.starts, &self.media) {
-            (Some(starts), _) if matches!(self.format, stream::Format::DashFlac { .. }) => Shared::dash(starts.clone(), self.duration_ms, self.format.clone(), self.info.clone(), head_only),
+            (Some(starts), _) if matches!(self.format, stream::Format::DashFlac { .. }) => Shared::dash(starts.clone(), self.duration_ms, self.loudness_db, self.format.clone(), self.info.clone(), head_only),
             (Some(starts), _) => Shared::segmented(starts.clone(), self.duration_ms, self.loudness_db, head_only),
             (None, stream::Media::Feed(_)) => Shared::feed(self.size, self.duration_ms, head_only),
             (None, _) => Shared::new(self.size, self.duration_ms, self.loudness_db, self.format.clone(), self.info.clone(), head_only),
@@ -4248,6 +4263,14 @@ pub fn art_uri(t: &Track) -> Option<String> {
 #[cfg(test)]
 mod playback_tests {
     use super::*;
+
+    #[test]
+    fn same_song_upgrade_keeps_loudness_when_missing() {
+        assert_eq!(upgrade_loudness(None, Some(6.27)), Some(6.27));
+        assert_eq!(upgrade_loudness(Some(2.0), Some(6.27)), Some(2.0));
+        assert_eq!(upgrade_loudness(None, None), None);
+        assert_eq!(upgrade_loudness(Some(f32::NAN), Some(3.0)), Some(3.0));
+    }
 
     #[test]
     fn staged_download_survives_decoder_drop_and_handoff() {

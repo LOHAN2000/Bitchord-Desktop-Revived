@@ -1020,6 +1020,10 @@ impl AudioHandle {
         self.status.volume.lock().unwrap().app
     }
 
+    pub(crate) fn loudness_analysis_enabled(&self) -> bool {
+        !self.status.bit_perfect() && Normalize::from_u8(self.status.normalize.load(Ordering::Relaxed)) != Normalize::Off
+    }
+
     pub fn set_normalize(&self, level: Normalize) {
         self.status.normalize.store(level as u8, Ordering::Relaxed);
         self.status.limit.store(level != Normalize::Off, Ordering::Relaxed);
@@ -1618,7 +1622,10 @@ fn norm_db(status: &AudioStatus, shared: Option<&Shared>) -> Option<f32> {
     if level == Normalize::Off {
         return None;
     }
-    Some((level.offset_db() - shared?.loudness_db?).min(MAX_BOOST_DB))
+    let shared = shared?;
+    let gain = (level.offset_db() - shared.normalization_loudness()?).min(MAX_BOOST_DB);
+    let peak_limit = shared.normalization_peak().map(|peak| -20.0 * peak.log10());
+    Some(peak_limit.map_or(gain, |limit| gain.min(limit)))
 }
 
 fn norm_gain(status: &AudioStatus, shared: Option<&Shared>) -> f32 {
@@ -3172,7 +3179,7 @@ fn run(
                 held_position = None;
                 let gain = norm_gain(&status, Some(&s));
                 show_norm(&status, Some(&s));
-                log::info!("audio: loudness {:?} dB, normalization gain {gain:.3}", s.loudness_db);
+                log::info!("audio: loudness {:?} dB, normalization gain {gain:.3}", s.normalization_loudness());
                 // The timer's fade carries on across songs; one started after it went off
                 // plays at full volume.
                 if sleep_hush && sleep.is_none() {
@@ -3446,7 +3453,7 @@ fn run(
                 output.set_track_format(track);
                 let gain = norm_gain(&status, Some(&s));
                 show_norm(&status, Some(&s));
-                log::info!("audio: hi-res loudness {:?} dB, normalization gain {gain:.3}", s.loudness_db);
+                log::info!("audio: hi-res loudness {:?} dB, normalization gain {gain:.3}", s.normalization_loudness());
                 sync_players_volume(&player, &fading, &status, &output, sleep_vol);
                 norm = Arc::new(AtomicU32::new(gain.to_bits()));
                 fade_out = Arc::new(AtomicU32::new(0));

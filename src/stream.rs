@@ -16,6 +16,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
+mod loudness;
+
 const BLOCK: u64 = 256 * 1024;
 /// The first block is smaller: a decoder opens after a few hundred bytes, so playback
 /// waits on this one alone, and it still holds seconds of audio while the next arrive.
@@ -182,6 +184,8 @@ pub struct Shared {
     pub duration_ms: u64,
     /// YouTube's loudness for this stream, in dB above its -14 LUFS target.
     pub loudness_db: Option<f32>,
+    replay_gain: std::sync::OnceLock<Option<ReplayGain>>,
+    measured_loudness: std::sync::OnceLock<loudness::Measurement>,
     pub tempo: Arc<std::sync::OnceLock<Option<f32>>>,
     /// The container and codec this buffer holds.
     pub format: Format,
@@ -198,6 +202,78 @@ pub struct Shared {
     changed: tokio::sync::Notify,
     /// Set when the download fails, for lock-free checks on the audio callback thread.
     failed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ReplayGain {
+    track_db: f32,
+    peak: Option<f32>,
+}
+
+fn vorbis_replay_gain(mut data: &[u8]) -> Option<ReplayGain> {
+    fn take_u32(data: &mut &[u8]) -> Option<usize> {
+        let input = *data;
+        let value = u32::from_le_bytes(input.get(..4)?.try_into().ok()?) as usize;
+        *data = input.get(4..)?;
+        Some(value)
+    }
+    fn take_string<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let len = take_u32(data)?;
+        let input = *data;
+        let value = input.get(..len)?;
+        *data = input.get(len..)?;
+        Some(value)
+    }
+    take_string(&mut data)?;
+    let count = take_u32(&mut data)?;
+    if count > data.len() / 4 {
+        return None;
+    }
+    let (mut track_db, mut peak, mut reference) = (None, None, None);
+    for _ in 0..count {
+        let tag = take_string(&mut data)?;
+        let Ok(tag) = std::str::from_utf8(tag) else { continue };
+        let Some((key, value)) = tag.split_once('=') else { continue };
+        let Some(value) = value.split_whitespace().next().and_then(|s| s.parse::<f32>().ok()).filter(|v| v.is_finite()) else { continue };
+        if key.eq_ignore_ascii_case("REPLAYGAIN_TRACK_GAIN") && (-60.0..=60.0).contains(&value) {
+            track_db = Some(value);
+        } else if key.eq_ignore_ascii_case("REPLAYGAIN_TRACK_PEAK") && value > 0.0 && value <= 1.0 {
+            peak = Some(value);
+        } else if key.eq_ignore_ascii_case("REPLAYGAIN_REFERENCE_LOUDNESS") {
+            reference = Some(value);
+        }
+    }
+    if reference.is_some_and(|db| (db - 89.0).abs() > 0.1) {
+        return None;
+    }
+    Some(ReplayGain { track_db: track_db?, peak })
+}
+
+fn flac_replay_gain(mut data: &[u8]) -> Option<ReplayGain> {
+    if data.starts_with(b"ID3") {
+        let prefix = data.get(..10)?;
+        if prefix[6..10].iter().any(|b| *b >= 128) {
+            return None;
+        }
+        let size = prefix[6..10].iter().fold(0usize, |size, b| (size << 7) | usize::from(*b));
+        let footer = if prefix[3] == 4 && prefix[5] & 0x10 != 0 { 10 } else { 0 };
+        data = data.get(10 + size + footer..)?;
+    }
+    data = data.strip_prefix(b"fLaC")?;
+    loop {
+        let header = data.get(..4)?;
+        let kind = header[0] & 0x7f;
+        let last = header[0] & 0x80 != 0;
+        let len = u32::from_be_bytes([0, header[1], header[2], header[3]]) as usize;
+        let body = data.get(4..4 + len)?;
+        if kind == 4 {
+            return vorbis_replay_gain(body);
+        }
+        if last {
+            return None;
+        }
+        data = data.get(4 + len..)?;
+    }
 }
 
 impl Shared {
@@ -219,8 +295,8 @@ impl Shared {
         Self::build(starts.len(), 0, windowed, duration_ms, loudness_db, Format::Aac, None, false, Some(starts.into()), head_only)
     }
 
-    pub fn dash(starts: Vec<f64>, duration_ms: u64, format: Format, info: Option<crate::hires::Info>, head_only: bool) -> Arc<Self> {
-        Self::build(starts.len(), 0, true, duration_ms, None, format, info, false, Some(starts.into()), head_only)
+    pub fn dash(starts: Vec<f64>, duration_ms: u64, loudness_db: Option<f32>, format: Format, info: Option<crate::hires::Info>, head_only: bool) -> Arc<Self> {
+        Self::build(starts.len(), 0, true, duration_ms, loudness_db, format, info, false, Some(starts.into()), head_only)
     }
 
     pub(crate) fn dash_decode_failed(&self) {
@@ -256,6 +332,8 @@ impl Shared {
             total,
             duration_ms,
             loudness_db,
+            replay_gain: std::sync::OnceLock::new(),
+            measured_loudness: std::sync::OnceLock::new(),
             tempo: Arc::new(std::sync::OnceLock::new()),
             format,
             info,
@@ -335,6 +413,35 @@ impl Shared {
     /// The first buffered block, if already loaded in memory (used for non-blocking header inspection).
     pub fn head_block(&self) -> Option<Bytes> {
         self.inner.lock().unwrap().blocks.first().cloned().flatten()
+    }
+
+    pub(crate) fn cache_flac_replay_gain(&self) {
+        if self.replay_gain.get().is_some() {
+            return;
+        }
+        if let Some(head) = self.head_block() {
+            let _ = self.replay_gain.get_or_init(|| {
+                let result = flac_replay_gain(&head);
+                if let Some(gain) = result {
+                    log::info!("audio: FLAC ReplayGain track {:.2} dB, peak {:?}", gain.track_db, gain.peak);
+                }
+                result
+            });
+        }
+    }
+
+    pub(crate) fn normalization_loudness(&self) -> Option<f32> {
+        self.replay_gain.get().copied().flatten().map(|gain| -4.0 - gain.track_db)
+            .or_else(|| self.measured_loudness.get().map(|m| m.lufs + 14.0))
+            .or_else(|| self.loudness_db.filter(|db| db.is_finite()))
+    }
+
+    pub(crate) fn normalization_peak(&self) -> Option<f32> {
+        if let Some(gain) = self.replay_gain.get().copied().flatten() {
+            gain.peak
+        } else {
+            self.measured_loudness.get().map(|m| m.peak)
+        }
     }
 
     /// Wait until the download stops, however it ends.
@@ -1108,6 +1215,16 @@ impl Seek for StreamReader {
 /// download). Opus ones are always seekable: WebM's index is at the start. Raw PCM
 /// (decoded in-process, e.g. Dolby Atmos) plays straight from the buffer.
 pub fn decoder(shared: Arc<Shared>, seekable: bool) -> anyhow::Result<TrackDecoder> {
+    if matches!(&shared.format, Format::File { hint: "flac", .. }) {
+        let result = decode_inner(shared.clone(), seekable)?;
+        shared.cache_flac_replay_gain();
+        Ok(result)
+    } else {
+        decode_inner(shared, seekable)
+    }
+}
+
+fn decode_inner(shared: Arc<Shared>, seekable: bool) -> anyhow::Result<TrackDecoder> {
     if let Some(starts) = shared.segments.clone() {
         let duration_ms = shared.duration_ms;
         if let Format::DashFlac { init, rate } = &shared.format {
@@ -1463,12 +1580,18 @@ pub enum TrackDecoder {
     Hls(Box<crate::hls::HlsSource>),
     /// AAC in an MP4 (YouTube's, uploads, downloads, JioSaavn's), trimmed to its edit list.
     Aac(Mp4Trim<rodio::Decoder<StreamReader>>),
+    Measured(Box<loudness::MeasuredDecoder>),
 }
 
 impl TrackDecoder {
+    pub(crate) fn with_loudness(self, shared: &Arc<Shared>, audio: crate::audio::AudioHandle) -> Self {
+        loudness::MeasuredDecoder::wrap(self, shared, audio)
+    }
+
     /// Verifies whether `self` + `shared` represent an authentic, non-downmixed lossless source
     /// and resolves its authoritative bit depth without blocking on network reads.
     pub fn source_spec(&self, shared: &Shared) -> SourceSpec {
+        if let Self::Measured(d) = self { return d.inner.source_spec(shared); }
         let decoded_rate = rodio::Source::sample_rate(self).get();
         let decoded_channels = rodio::Source::channels(self).get();
         if shared.feed || matches!(self, Self::Opus(_) | Self::Hls(_)) {
@@ -1560,6 +1683,7 @@ impl Iterator for TrackDecoder {
             Self::DashFlac(d) => d.next(),
             Self::Hls(d) => d.next(),
             Self::Aac(d) => d.next(),
+            Self::Measured(d) => d.next(),
         }
     }
 }
@@ -1574,6 +1698,7 @@ impl rodio::Source for TrackDecoder {
             Self::DashFlac(d) => d.current_span_len(),
             Self::Hls(d) => d.current_span_len(),
             Self::Aac(d) => d.current_span_len(),
+            Self::Measured(d) => rodio::Source::current_span_len(&d.inner),
         }
     }
     fn channels(&self) -> rodio::ChannelCount {
@@ -1585,6 +1710,7 @@ impl rodio::Source for TrackDecoder {
             Self::DashFlac(d) => d.channels(),
             Self::Hls(d) => d.channels(),
             Self::Aac(d) => d.channels(),
+            Self::Measured(d) => rodio::Source::channels(&d.inner),
         }
     }
     fn sample_rate(&self) -> rodio::SampleRate {
@@ -1596,6 +1722,7 @@ impl rodio::Source for TrackDecoder {
             Self::DashFlac(d) => d.sample_rate(),
             Self::Hls(d) => d.sample_rate(),
             Self::Aac(d) => d.sample_rate(),
+            Self::Measured(d) => rodio::Source::sample_rate(&d.inner),
         }
     }
     fn total_duration(&self) -> Option<Duration> {
@@ -1607,6 +1734,7 @@ impl rodio::Source for TrackDecoder {
             Self::DashFlac(d) => d.total_duration(),
             Self::Hls(d) => d.total_duration(),
             Self::Aac(d) => d.total_duration(),
+            Self::Measured(d) => rodio::Source::total_duration(&d.inner),
         }
     }
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
@@ -1618,6 +1746,7 @@ impl rodio::Source for TrackDecoder {
             Self::DashFlac(d) => d.try_seek(pos),
             Self::Hls(d) => d.try_seek(pos),
             Self::Aac(d) => d.try_seek(pos),
+            Self::Measured(d) => d.seek(pos),
         }
     }
 }
@@ -1755,6 +1884,43 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use rodio::Source;
+
+    #[test]
+    fn replay_gain_uses_track_tags_and_rejects_truncated_metadata() {
+        let tags = ["replaygain_track_gain=-10.27 dB", "REPLAYGAIN_TRACK_PEAK=0.95", "REPLAYGAIN_ALBUM_GAIN=-2 dB"];
+        let mut body = vec![0, 0, 0, 0];
+        body.extend_from_slice(&(tags.len() as u32).to_le_bytes());
+        for tag in tags {
+            body.extend_from_slice(&(tag.len() as u32).to_le_bytes());
+            body.extend_from_slice(tag.as_bytes());
+        }
+        let mut flac = b"fLaC".to_vec();
+        flac.extend_from_slice(&[0, 0, 0, 34]);
+        flac.extend_from_slice(&[0; 34]);
+        let len = (body.len() as u32).to_be_bytes();
+        flac.extend_from_slice(&[0x84, len[1], len[2], len[3]]);
+        flac.extend_from_slice(&body);
+        let gain = super::flac_replay_gain(&flac).unwrap();
+        assert!((gain.track_db + 10.27).abs() < 0.0001);
+        assert_eq!(gain.peak, Some(0.95));
+        for end in 0..flac.len() {
+            assert!(super::flac_replay_gain(&flac[..end]).is_none());
+        }
+        let shared = super::Shared::from_bytes_with_format(flac, 0, Some(2.0), super::Format::File { hint: "flac", mime: None }, None);
+        shared.cache_flac_replay_gain();
+        assert!((shared.normalization_loudness().unwrap() - 6.27).abs() < 0.0001);
+        assert_eq!(shared.normalization_peak(), Some(0.95));
+    }
+
+    #[test]
+    fn replay_gain_ignores_album_only_and_non_finite_track_gain() {
+        for tag in ["REPLAYGAIN_ALBUM_GAIN=-5 dB", "REPLAYGAIN_TRACK_GAIN=NaN dB", "REPLAYGAIN_TRACK_GAIN=1000 dB"] {
+            let mut body = vec![0, 0, 0, 0, 1, 0, 0, 0];
+            body.extend_from_slice(&(tag.len() as u32).to_le_bytes());
+            body.extend_from_slice(tag.as_bytes());
+            assert!(super::vorbis_replay_gain(&body).is_none());
+        }
+    }
 
     #[test]
     fn float_pcm_keeps_hi_res_samples_without_sixteen_bit_quantization() {
