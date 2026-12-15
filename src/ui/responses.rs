@@ -1204,6 +1204,8 @@ impl App {
             self.community.clear();
             self.live_shows.clear();
             self.videos_for_you.clear();
+            // The drum's spin and its last win are the old scope's, not the new one's.
+            self.hero.reset_gacha();
             self.rebuild_home_rows();
         }
         // An Undo made meanwhile was the last account's: it isn't sent as this one.

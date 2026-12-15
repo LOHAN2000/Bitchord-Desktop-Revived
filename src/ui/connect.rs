@@ -22,12 +22,18 @@ pub struct ConnectUi {
     qr_cache: Option<(String, usize, Vec<bool>)>,
 }
 
+/// How many phone commands one frame applies before leaving the rest queued: a phone
+/// flooding controls must not hold local input and rendering hostage behind its backlog.
+const COMMANDS_PER_FRAME: usize = 8;
+
 impl ConnectUi {
     pub fn new(backend: &crate::backend::Backend) -> Self {
         let mut host = ConnectHost::new(backend.data_dir().to_owned(), backend.wake_arc());
         let snap = host.snapshot();
         if snap.enabled {
-            host.start(backend);
+            // A failed startup stays in last_error for the status line; the toggle is
+            // saved off, so retrying is one click, not a detour through off first.
+            let _ = host.start(backend);
         }
         Self {
             host,
@@ -52,24 +58,31 @@ pub fn tick(app: &mut App, ctx: &egui::Context) {
         return;
     }
 
-    let cmds = app.connect.host.take_commands();
+    // A bounded slice per frame, and a follow-up frame whenever the backlog isn't
+    // empty, so the work is spread instead of landing on one frame all at once.
+    let cmds = app.connect.host.take_commands_bounded(COMMANDS_PER_FRAME);
     for cmd in cmds {
         apply_command(app, cmd);
+    }
+    if app.connect.host.has_pending_commands() {
+        ctx.request_repaint();
     }
 
     let has_clients = app.connect.host.has_connected_clients();
     let is_playing = app.playing();
     let buffering = app.buffering;
-    let shown = app.shown().cloned();
+    // A natural handoff keeps the outgoing song on screen after the audio position has
+    // switched to the incoming one: the track and its clock come from the same side of
+    // it, or the phone pairs the outgoing song with the incoming timer.
+    let hold = app.mix_hold();
+    let shown = hold.map(|h| h.track.clone()).or_else(|| app.shown().cloned());
     let pos_ms = app
         .resume_at
-        .unwrap_or_else(|| app.audio.status.position_smooth())
+        .unwrap_or_else(|| if hold.is_some() { app.audio.status.outgoing_position() } else { app.audio.status.position_smooth() })
         .as_millis() as i64;
-    let dur_ms = app
-        .audio
-        .status
-        .duration()
-        .map(|d| d.as_millis() as i64)
+    let dur_ms = hold
+        .map(|h| (h.total * 1000.0) as i64)
+        .or_else(|| app.audio.status.duration().map(|d| d.as_millis() as i64))
         .or_else(|| shown.as_ref().and_then(|t| t.duration).map(|s| s as i64 * 1000))
         .unwrap_or(0);
     let volume = app.audio.volume();
@@ -184,7 +197,7 @@ fn apply_command(app: &mut App, cmd: ConnectCommand) {
                 .iter()
                 .map(|t| (t.id.clone(), t.clone()))
                 .collect();
-            let songs: Vec<Track> = tracks
+            let mut songs: Vec<Track> = tracks
                 .into_iter()
                 .map(|wire| {
                     if let Some(known) = existing.get(&wire.video_id) {
@@ -194,8 +207,28 @@ fn apply_command(app: &mut App, cmd: ConnectCommand) {
                     }
                 })
                 .collect();
-            let safe_index = index.min(songs.len().saturating_sub(1));
+            let mut safe_index = index.min(songs.len().saturating_sub(1));
+            // The phone's queue is a new selection, so the explicit filter takes it as the
+            // Replace path takes a played list — the row it picks isn't playing here to
+            // be exempted — with the same index shift, and an all-explicit queue is
+            // refused rather than emptied.
+            if app.queue.hide_explicit {
+                safe_index = songs.iter().take(safe_index).filter(|t| !t.explicit).count();
+                songs.retain(|t| !t.explicit);
+                if songs.is_empty() {
+                    app.connect.host.force_resync();
+                    return;
+                }
+                // The count can name a slot past the filtered tail — the row the phone
+                // picked was explicit — and adopt doesn't clamp, so the last clean
+                // song plays, the way replace clamps its own selection.
+                safe_index = safe_index.min(songs.len() - 1);
+            }
             app.drop_pending_play();
+            // The phone's queue is unrelated to what was playing: the source card that
+            // was active belongs to the old queue, and its pill must not toggle this one.
+            app.queue_source = None;
+            app.played_title = None;
             app.queue.adopt(songs, safe_index, None);
             app.connect.host.invalidate_published_window();
             if let Some(mode) = repeat_mode {
@@ -217,6 +250,12 @@ fn apply_command(app: &mut App, cmd: ConnectCommand) {
                 return;
             }
             let Some(cur_idx) = app.queue.index else { return };
+            // The revision check is the cheap one: a stale edit must not pay for cloning
+            // the whole queue before it is turned away.
+            if published_window_stale(app.connect.host.published_window(), window_rev) {
+                app.connect.host.force_resync();
+                return;
+            }
             let existing: std::collections::HashMap<String, Track> = app
                 .queue
                 .tracks
@@ -244,11 +283,24 @@ fn apply_command(app: &mut App, cmd: ConnectCommand) {
                 return;
             }
             app.connect.host.invalidate_published_window();
-            app.queue.shuffle_original = None;
+            // The edit is the new order: shuffle is off by it, and a playlist still
+            // loading behind must not shuffle its pages into that order.
+            app.queue.shuffle_off();
+            // The splice can remove the staged next track: re-check staging now so the
+            // gapless decoder doesn't start it before the next frame's own check.
+            app.sync_staged();
             app.prefetch_next();
         }
-        ConnectCommand::JumpTo { video_id, index, position_ms, play } => {
+        ConnectCommand::JumpTo { video_id, index, window_rev, position_ms, play } => {
             if app.jam.locked() {
+                return;
+            }
+            // An index-only jump is a position in the queue as the phone last saw it:
+            // the revision it was aimed at has to still be the advertised one, or the
+            // same index now names a different song. An ID-based lookup finds its own
+            // track wherever it landed.
+            if video_id.is_empty() && published_window_stale(app.connect.host.published_window(), window_rev) {
+                app.connect.host.force_resync();
                 return;
             }
             let Some(target_idx) = resolve_jump_target(
@@ -269,6 +321,15 @@ fn apply_command(app: &mut App, cmd: ConnectCommand) {
                 app.hold_paused_at(at, false);
             }
         }
+    }
+}
+
+/// The revision a phone edited against is no longer the advertised one (or nothing is
+/// advertised): the edit cannot be applied without guessing at the queue's state.
+fn published_window_stale(window: Option<&PublishedWindow>, expected_rev: Option<u64>) -> bool {
+    match window {
+        Some(win) => expected_rev != Some(win.revision),
+        None => true,
     }
 }
 
@@ -413,7 +474,7 @@ fn host_controls_card(app: &mut App, ui: &mut Ui, snap: &ConnectSnapshot) {
                             app.connect.pin_input = next.pin;
                         }
                     }
-                    Err(err) => app.toast(format!("Could not save Connect setting: {err}")),
+                    Err(err) => app.toast(format!("Connect could not start: {err}")),
                 }
             }
         });
@@ -452,6 +513,11 @@ fn pairing_card(app: &mut App, ui: &mut Ui, snap: &ConnectSnapshot) {
                 dim(
                     ui,
                     "Open BitChord Android → Settings → Connect (LAN Remote) or Player → Audio Output → BitChord PC, then enter this PIN.",
+                );
+                ui.add_space(6.0);
+                dim(
+                    ui,
+                    "v1 sends the PIN and playback data unencrypted over this network, so pair on Wi-Fi you trust — or through a VPN like Tailscale, whose tunnel encrypts it.",
                 );
                 ui.add_space(10.0);
                 ui.label(

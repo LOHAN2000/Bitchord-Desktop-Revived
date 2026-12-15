@@ -1528,7 +1528,7 @@ impl Backend {
                     );
                     let live_ids: std::collections::HashSet<&str> = dealt.iter().filter_map(|c| match &c.target { Target::Song(t) => Some(t.id.as_str()), _ => None }).collect();
                     let videos = interleave(
-                        per_artist.iter().map(|(l, v)| v.iter().filter(|c| !live_ids.contains(match &c.target { Target::Song(t) => t.id.as_str(), _ => "" })).cloned()).collect(),
+                        per_artist.iter().map(|(_, v)| v.iter().filter(|c| !live_ids.contains(match &c.target { Target::Song(t) => t.id.as_str(), _ => "" })).cloned()).collect(),
                         12,
                     );
                     Resp::ArtistVideos { live: dealt, videos }
@@ -2253,7 +2253,7 @@ impl Backend {
             }
         };
         // What a hi-res source is asked for: the song that will play, or the video itself.
-        let meta = song.clone().or_else(|| song_of.cloned()).or_else(|| track.cloned());
+        let mut meta = song.clone().or_else(|| song_of.cloned()).or_else(|| track.cloned());
         if self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation {
             return Ok(());
         }
@@ -2323,6 +2323,10 @@ impl Backend {
                     Err(e) if song.is_some() => {
                         log::warn!("{listed}'s song {video_id} won't play ({e:#}); playing the music video");
                         (song, video_id) = (None, listed.to_owned());
+                        // Retries and upgrades now follow the video itself, not the song
+                        // version that wouldn't open: a provider matched against the song
+                        // would hand back its audio under the video's id.
+                        meta = track.cloned();
                         // The UI took the song as playing already.
                         if was_carried {
                             let _ = self.tx.send(Resp::PlayingAs { generation, listed: listed.to_owned(), song: None });
@@ -2815,7 +2819,7 @@ impl Backend {
             return (Shared::from_bytes_with_format(data, s.duration_ms, s.loudness_db, s.format, s.info), source, deferred);
         }
         match (&s.starts, &s.media) {
-            (Some(starts), _) => log::info!("stream {video_id}: {} HLS segments from {source:?}", starts.len()),
+            (Some(starts), _) => log::info!("stream {video_id}: {} segments from {source:?}", starts.len()),
             (None, _) => log::info!("stream {video_id}: {} bytes {} from {source:?}", s.size, s.kind()),
         }
         let shared = s.buffer(prefetch);
@@ -2853,7 +2857,14 @@ impl Backend {
                     Some(RefreshSelection::Addon(addon)) => {
                         let s = tokio::time::timeout(HIRES_WAIT, addon.refresh(&this.http())).await
                             .map_err(|_| anyhow::anyhow!("addon playback refresh timed out"))??;
-                        (stream::Media::File(s.url), s.format, s.size)
+                        let media = match s.segments {
+                            Some((urls, fresh_starts)) => {
+                                anyhow::ensure!(starts.as_deref() == Some(fresh_starts.as_slice()), "the DASH timeline changed");
+                                stream::Media::Segments(urls)
+                            }
+                            None => stream::Media::File(s.url),
+                        };
+                        (media, s.format, s.size)
                     }
                     None => {
                         let s = this.resolve_from(source, &id, format.clone()).await?;
@@ -3292,9 +3303,13 @@ impl Backend {
             log::info!("hi-res: no copy of \"{}\" on {} source(s)", track.title, sources.len());
             return None;
         };
+        let (media, starts) = match found.segments {
+            Some((urls, starts)) => (stream::Media::Segments(urls), Some(starts)),
+            None => (stream::Media::File(found.url), None),
+        };
         Some(ResolvedStream {
-            media: stream::Media::File(found.url),
-            starts: None,
+            media,
+            starts,
             size: found.size,
             duration_ms: found.duration_ms,
             user_agent: hires::agent().to_owned(),
@@ -3601,7 +3616,7 @@ impl Backend {
         let shared = if let Some(data) = s.data {
             Shared::from_bytes_with_format(data, s.duration_ms, s.loudness_db, s.format.clone(), s.info.clone())
         } else {
-            let shared = Shared::new(s.size, s.duration_ms, s.loudness_db, s.format.clone(), s.info.clone(), false);
+            let shared = s.buffer(false);
             let refresh = Some(self.refresher(source, &video_id, &s));
             self.rt.spawn(stream::download(
                 self.http(),
@@ -3974,6 +3989,7 @@ impl ResolvedStream {
     /// A buffer laid out for this stream. `head_only`: a prefetch's.
     fn buffer(&self, head_only: bool) -> Arc<Shared> {
         match (&self.starts, &self.media) {
+            (Some(starts), _) if matches!(self.format, stream::Format::DashFlac { .. }) => Shared::dash(starts.clone(), self.duration_ms, self.format.clone(), self.info.clone(), head_only),
             (Some(starts), _) => Shared::segmented(starts.clone(), self.duration_ms, self.loudness_db, head_only),
             (None, stream::Media::Feed(_)) => Shared::feed(self.size, self.duration_ms, head_only),
             (None, _) => Shared::new(self.size, self.duration_ms, self.loudness_db, self.format.clone(), self.info.clone(), head_only),

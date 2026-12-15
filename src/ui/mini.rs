@@ -1678,10 +1678,21 @@ fn credit_due(app: &App, lyrics: &crate::lyrics::Lyrics, t: f64, off: f64) -> Op
     let last = lyrics.lines.iter().rev().find(|l| !l.instrumental)?;
     let end = f64::from(last.end()) / 1000.0;
     let len = f64::from(song_length(app, app.current()));
-    // As the audio engine crossfades: in real time (more of the song when faster), and
-    // only for songs longer than twice the fade.
+    // The fade the boundary will really run, not the setting alone: the engine's window
+    // under CrossMix, and a gapless chain across it means no blend at all. A held
+    // handoff's song takes its own blend's length — the live window has moved on to
+    // the song that took over and its next, and would zero this song's fade from
+    // under it. In real time (more of the song when faster), and only for songs
+    // longer than twice the fade.
     let speed = f64::from(app.audio.status.speed());
-    let fade = f64::from(app.transition.blend_secs()) * speed;
+    let fade = if let Some(hold) = app.mix_hold() {
+        f64::from(hold.mix)
+    } else if app.audio.status.chains_next() {
+        0.0
+    } else {
+        let mix = f64::from(app.audio.status.mix_secs(Some(std::time::Duration::from_secs_f32(len as f32))));
+        if mix > 0.0 { mix } else { f64::from(app.transition.blend_secs()) }
+    } * speed;
     let fade = if len > 2.0 * fade { fade } else { 0.0 };
     let due = if len > 0.0 { end.min(len - fade - CREDIT_SECS * speed - off) } else { end };
     (t >= due).then_some(end)

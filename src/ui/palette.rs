@@ -100,7 +100,7 @@ const SECTIONS: [(&str, SettingsTab); 38] = {
         ("Equalizer", Playback),
         ("Song ratings", Playback),
         ("Transition", Playback),
-        ("Blend skips", Playback),
+        ("Pause, play, forward and backward transitions", Playback),
         ("Music sources", Sources),
         ("How songs play", Sources),
         ("Source priority", Sources),
@@ -534,7 +534,15 @@ mod tests {
             assert!(SECTIONS.iter().any(|&(name, t)| t == tab && name == tab.label()), "{:?} isn't listed as its own tab", tab.label());
         }
         for (name, tab) in SECTIONS.into_iter().filter(|(name, tab)| *name != tab.label()) {
-            assert!(code.contains(&format!("(ui, \"{name}\"")), "no section titled {name:?} in {:?}", tab.label());
+            // A section is drawn as a page's own heading call — `(ui, "Name")` — but a row
+            // inside one is too (`setting_row(ui, …)`); the row passes a plain contains
+            // check while naming no section, so it doesn't count here. The prefix goes
+            // without its paren: match_indices hands back the `(`'s own position, so the
+            // text before it ends at the row helper's name.
+            let drawn = code
+                .match_indices(&format!("(ui, \"{name}\""))
+                .any(|(at, _)| !code[..at].ends_with("setting_row"));
+            assert!(drawn, "no section titled {name:?} in {:?}", tab.label());
         }
     }
 

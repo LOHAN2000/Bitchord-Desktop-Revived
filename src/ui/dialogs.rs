@@ -169,7 +169,24 @@ impl App {
                             Some(Err(TryRecvError::Disconnected)) => *pending_cover = None,
                             Some(Err(TryRecvError::Empty)) | None => {}
                         }
-                        match cover_picker(ui, thumbs, cover.as_ref(), pending_cover.is_some()) {
+                        // The picture controls grew this dialog past what a 760×480 window
+                        // shows: the body scrolls in the height left above the buttons,
+                        // so Save and Cancel stay reachable in a short window.
+                        let room = (ui.ctx().content_rect().height() - 160.0).max(180.0);
+                        let pick = egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                let pick = cover_picker(ui, thumbs, cover.as_ref(), pending_cover.is_some());
+                                ui.add_space(16.0);
+                                text_field(ui, "Name", title, false, "Playlist name");
+                                ui.add_space(16.0);
+                                text_field(ui, "Description", description, true, "Add an optional description");
+                                ui.add_space(16.0);
+                                field_label(ui, "Visibility");
+                                privacy_picker(ui, privacy);
+                                pick
+                            })
+                            .inner;
+                        match pick {
                             Some(CoverPick::Change) => *pending_cover = Some(Self::pick_cover(ui.ctx())),
                             Some(CoverPick::Remove) => {
                                 *pending_cover = None;
@@ -177,13 +194,6 @@ impl App {
                             }
                             None => {}
                         }
-                        ui.add_space(16.0);
-                        text_field(ui, "Name", title, false, "Playlist name");
-                        ui.add_space(16.0);
-                        text_field(ui, "Description", description, true, "Add an optional description");
-                        ui.add_space(16.0);
-                        field_label(ui, "Visibility");
-                        privacy_picker(ui, privacy);
                         ui.add_space(26.0);
                         let can_save = pending_cover.is_none() && !title.trim().is_empty();
                         let (ok, _, cancel) = dialog_buttons(ui, "Save", None, can_save, accent);

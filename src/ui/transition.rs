@@ -261,22 +261,24 @@ fn manual_length(app: &mut App, ui: &mut Ui) {
 }
 
 /// The listener's say over a crossmix: which transition, how long, how far tempos bend to
-/// meet, and whether the stunts are in the pool (Mochy's `CrossmixControls`).
+/// meet, and whether the stunts are in the pool (Mochy's `CrossmixControls`). None of
+/// these reach the audio engine yet — they save, and say they save, the way "Songs loaded
+/// ahead" and "Layered effect" do.
 fn crossmix_controls(app: &mut App, ui: &mut Ui) {
     ui.add_space(16.0);
-    control_heading(ui, "Transition", "Let BitChord pick the one that fits each pair, or hear the same one every time");
+    control_heading(ui, "Transition", "Let BitChord pick the one that fits each pair, or hear the same one every time. Saved with your settings; CrossMix still picks the blend that fits each pair.");
     ui.add_space(10.0);
     style_select(app, ui);
 
     ui.add_space(16.0);
-    control_heading(ui, "Length", "How long the two songs play together. Long blends need two songs that lock on the beat.");
+    control_heading(ui, "Length", "How long the two songs play together. Long blends need two songs that lock on the beat. Saved for future use: it does not change how long CrossMix blends yet.");
     ui.add_space(10.0);
     if let Some(i) = segmented(ui, "crossmix-length", Length::ALL.map(|l| l.label()), app.transition.length as usize) {
         app.transition.length = Length::ALL[i];
     }
 
     ui.add_space(16.0);
-    control_heading(ui, "Tempo match", "How far the slower song may be sped up so its beat lands on the other's. Off only locks songs already at one tempo.");
+    control_heading(ui, "Tempo match", "How far the slower song may be sped up so its beat lands on the other's. Off only locks songs already at one tempo. Saved for future use: it does not change how far songs bend to meet yet.");
     ui.add_space(10.0);
     if let Some(i) = segmented(ui, "crossmix-tempo", TempoMatch::ALL.map(|t| t.label()), app.transition.tempo_match as usize) {
         app.transition.tempo_match = TempoMatch::ALL[i];
@@ -288,11 +290,13 @@ fn crossmix_controls(app: &mut App, ui: &mut Ui) {
             app.set_transition();
         }
     });
+    caption(ui, "Saved with your settings. CrossMix still mixes when it hears a fit.");
     card_row(ui, "Stunts", |ui| {
         if toggle(ui, &mut app.transition.stunts, "Stunts").changed() {
             app.set_transition();
         }
     });
+    caption(ui, "Saved with your settings. Stunt transitions are not drawn yet.");
 }
 
 /// A control's heading inside the card: its name and its line about what it does.
@@ -369,6 +373,12 @@ fn card_row(ui: &mut Ui, label: &str, control: impl FnOnce(&mut Ui)) {
     ui.painter().galley(pos2(rect.left() + 6.0, rect.center().y - g.size().y / 2.0), g, theme::text());
     let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(rect.right() - 50.0, rect.top()), rect.right_bottom())).layout(egui::Layout::right_to_left(Align::Center)));
     control(&mut cui);
+}
+
+/// One line of small print under a control: what it saves versus what it does yet.
+fn caption(ui: &mut Ui, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 14.0), Sense::hover());
+    ui.painter().text(pos2(rect.left() + 6.0, rect.center().y), Align2::LEFT_CENTER, text, theme::regular(11.0), theme::text_dim());
 }
 
 // --------------------------------------------------------------- the transport fades
