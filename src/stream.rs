@@ -76,6 +76,7 @@ pub enum Media {
 pub struct DownloadFailure {
     pub reason: String,
     pub offer_backup: bool,
+    pub fallback_standard: bool,
 }
 
 /// Resolves fresh URLs for the same video and format.
@@ -365,6 +366,7 @@ impl Shared {
         Some(DownloadFailure {
             reason: inner.error.as_ref()?.clone(),
             offer_backup: inner.after_bot_check && inner.refused,
+            fallback_standard: false,
         })
     }
 
@@ -1146,7 +1148,12 @@ pub fn decoder(shared: Arc<Shared>, seekable: bool) -> anyhow::Result<TrackDecod
         Format::File { ref hint, ref mime } => {
             let hint = *hint;
             let mime = mime.clone();
+            let verify_flac = hint == "flac" && shared.info.as_ref().is_some_and(|i| i.codec.eq_ignore_ascii_case("flac"));
+            let expected_ms = shared.duration_ms;
             let mut reader = StreamReader::new(shared);
+            if verify_flac {
+                validate_flac_header(&mut reader, expected_ms)?;
+            }
             // An m4a is AAC in an MP4, like YouTube's own: trim its edit list's priming
             // and padding too. Anything else (FLAC, MP3, a feed) plays as it lies.
             let m4a = hint == "m4a";
@@ -1164,6 +1171,34 @@ pub fn decoder(shared: Arc<Shared>, seekable: bool) -> anyhow::Result<TrackDecod
             Ok(if m4a { TrackDecoder::Aac(Mp4Trim::new(dec, elst)) } else { TrackDecoder::Rodio(dec) })
         }
     }
+}
+
+fn validate_flac_header(reader: &mut (impl Read + Seek), expected_ms: u64) -> anyhow::Result<()> {
+    let mut prefix = [0u8; 10];
+    reader.read_exact(&mut prefix)?;
+    let offset = if &prefix[..3] == b"ID3" {
+        anyhow::ensure!(prefix[6..10].iter().all(|b| *b < 128), "invalid ID3 tag size");
+        let size = prefix[6..10].iter().fold(0u64, |size, b| (size << 7) | u64::from(*b));
+        10 + size + if prefix[3] == 4 && prefix[5] & 0x10 != 0 { 10 } else { 0 }
+    } else {
+        0
+    };
+    reader.seek(SeekFrom::Start(offset))?;
+    let mut header = [0u8; 42];
+    reader.read_exact(&mut header)?;
+    anyhow::ensure!(&header[..4] == b"fLaC", "declared FLAC does not have a native FLAC header");
+    anyhow::ensure!(header[4] & 0x7f == 0 && header[5..8] == [0, 0, 34], "invalid FLAC STREAMINFO");
+    let packed = u64::from_be_bytes(header[18..26].try_into()?);
+    let rate = packed >> 44;
+    let samples = packed & ((1u64 << 36) - 1);
+    anyhow::ensure!(rate > 0, "invalid FLAC sample rate");
+    if samples > 0 && expected_ms > 0 {
+        let actual_ms = samples * 1000 / rate;
+        let tolerance = 15_000u64.max(expected_ms / 10);
+        anyhow::ensure!(actual_ms.saturating_add(tolerance) >= expected_ms, "FLAC is shorter than the track: {actual_ms} ms vs {expected_ms} ms");
+    }
+    reader.seek(SeekFrom::Start(0))?;
+    Ok(())
 }
 
 /// Gapless trim points from an MP4 `moov` atom's `elst` edit list.
@@ -1778,6 +1813,25 @@ mod tests {
             &super::Format::PcmF32 { rate: 96_000, channels: 2 }, Some(&info), 768_000, 1_000, 96_000, 2,
         );
         assert_eq!(stats.bitrate_kbps, Some(8));
+    }
+
+    #[test]
+    fn declared_flac_header_rejects_non_flac_and_short_preview() {
+        let mut header = vec![0u8; 42];
+        header[..4].copy_from_slice(b"fLaC");
+        header[7] = 34;
+        let packed = (44_100u64 << 44) | (44_100 * 180);
+        header[18..26].copy_from_slice(&packed.to_be_bytes());
+        let mut full = std::io::Cursor::new(header.clone());
+        assert!(super::validate_flac_header(&mut full, 180_000).is_ok());
+        assert_eq!(full.position(), 0);
+        let mut tagged = vec![b'I', b'D', b'3', 4, 0, 0, 0, 0, 0, 0];
+        tagged.extend_from_slice(&header);
+        assert!(super::validate_flac_header(&mut std::io::Cursor::new(tagged), 180_000).is_ok());
+        let packed = (44_100u64 << 44) | (44_100 * 12);
+        header[18..26].copy_from_slice(&packed.to_be_bytes());
+        assert!(super::validate_flac_header(&mut std::io::Cursor::new(header), 180_000).is_err());
+        assert!(super::validate_flac_header(&mut std::io::Cursor::new(vec![0u8; 42]), 180_000).is_err());
     }
 
     #[test]

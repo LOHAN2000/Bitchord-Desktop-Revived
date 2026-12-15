@@ -104,7 +104,11 @@ pub struct Info {
 
 impl Info {
     pub fn lossless(&self) -> bool {
-        matches!(self.codec.to_ascii_lowercase().as_str(), "flac" | "alac" | "wav" | "aiff") || has_lossless_word(&self.quality)
+        match self.codec.trim().to_ascii_lowercase().as_str() {
+            "mp3" | "aac" | "opus" | "vorbis" | "ogg" | "mpeg" | "m4a" | "mp4a" => false,
+            "flac" | "alac" | "wav" | "aiff" => true,
+            _ => has_lossless_word(&self.quality),
+        }
     }
 
     /// More than CD: better than 48 kHz or more than 16 bits.
@@ -413,7 +417,15 @@ impl Client {
                     Ok(c) => c,
                     Err(e) => { last_err = Some(e); continue; }
                 };
-                for candidate in rank(candidates, &title, &artist, track.duration, prefer_atmos) {
+                for mut candidate in rank(candidates, &title, &artist, track.duration, prefer_atmos) {
+                    if let (Some(expected), Some(actual)) = (track.duration, candidate.duration) {
+                        if actual.saturating_add(15u32.max(expected / 10)) < expected {
+                            continue;
+                        }
+                    }
+                    if candidate.duration.is_none() {
+                        candidate.duration = track.duration;
+                    }
                     if seen.insert(candidate.id.clone()) {
                         out.push(candidate);
                     }
@@ -2241,6 +2253,11 @@ mod tests {
         assert_eq!(info("FLAC", Some(44_100), Some(16)).badge(), "Lossless");
         assert_eq!(info("FLAC", Some(96_000), Some(24)).badge(), "Hi-Res Lossless");
         assert_eq!(info("MP3", None, None).badge(), "High");
+        for codec in ["MP3", "AAC", "Opus", "Vorbis"] {
+            let mislabeled = Info { quality: "Hi-Res Lossless".into(), ..info(codec, Some(96_000), Some(24)) };
+            assert!(!mislabeled.lossless());
+            assert_eq!(mislabeled.rung(), 0);
+        }
         let atmos = Info { atmos: true, ..info("EAC3", None, None) };
         assert_eq!(atmos.badge(), "Dolby Atmos");
     }
