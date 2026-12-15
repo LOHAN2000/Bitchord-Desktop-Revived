@@ -344,6 +344,8 @@ pub fn icon_at(ui: &Ui, center: Pos2, glyph: char, size: f32, color: Color32) {
     let g = ui.painter().layout_no_wrap(glyph.to_string(), theme::icon_font(size), color);
     let ink = g.mesh_bounds;
     let pos = if ink.is_positive() { center - ink.center().to_vec2() } else { center - g.size() / 2.0 };
+    // Play is a triangle: centred on its box, its weight sits left. Centre its centroid.
+    let pos = if glyph == theme::icon::PLAY { pos + vec2(0.083 * size, 0.0) } else { pos };
     ui.painter().galley(pos, g, color);
 }
 
@@ -1218,7 +1220,7 @@ pub fn soft_shadow(ui: &Ui, rect: Rect, radius: f32, blur: f32, alpha: f32) {
 /// on the item that's playing.
 #[derive(Clone, Default)]
 pub struct NowPlaying {
-    pub song: Option<String>,
+    pub song: PlayingSong,
     pub source: Option<Target>,
     pub playing: bool,
 }
@@ -1229,12 +1231,23 @@ impl NowPlaying {
     }
 }
 
+/// The song playing, as lists light it up: the current track and, while a stand-in plays
+/// for it (its song version for a music video, or the other way round), the stand-in.
+#[derive(Clone, Default)]
+pub struct PlayingSong(pub [Option<String>; 2]);
+
+impl PlayingSong {
+    pub fn is(&self, id: &str) -> bool {
+        self.0.iter().any(|s| s.as_deref() == Some(id))
+    }
+}
+
 /// `Some(playing)` when `target` is what's loaded: the current song, or the album /
 /// playlist / artist the queue came from.
 pub fn active_state(ui: &Ui, target: &Target) -> Option<bool> {
     let np = ui.ctx().data(|d| d.get_temp::<NowPlaying>(NowPlaying::id()))?;
     let hit = match target {
-        Target::Song(t) => np.song.as_deref() == Some(t.id.as_str()),
+        Target::Song(t) => np.song.is(&t.id),
         t => np.source.as_ref() == Some(t),
     };
     hit.then_some(np.playing)
@@ -1252,11 +1265,13 @@ pub fn play_pause_glyph(ui: &Ui, center: Pos2, r: f32, color: Color32, playing: 
     }
 }
 
+/// A play triangle `r` tall each way from `center`, with its centroid (not its box) there,
+/// so in a round button it looks centred rather than leaning left.
 pub fn play_triangle(ui: &Ui, center: Pos2, r: f32, color: Color32) {
     let pts = vec![
-        center + vec2(-r * 0.6, -r),
-        center + vec2(r * 1.0, 0.0),
-        center + vec2(-r * 0.6, r),
+        center + vec2(-r * 0.6 + r / 15.0, -r),
+        center + vec2(r + r / 15.0, 0.0),
+        center + vec2(-r * 0.6 + r / 15.0, r),
     ];
     ui.painter().add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
 }

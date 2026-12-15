@@ -58,6 +58,8 @@ pub enum Req {
     Search(String),
     /// A search of only your library or only your uploads.
     SearchIn { query: String, scope: ytm::Scope },
+    /// The next page of a filtered search, by the token of the section it belongs to.
+    SearchMore { query: String, scope: ytm::Scope, section: SearchSection, token: String },
     /// Suggestions for a query; `round` comes back with them, so stale ones can be dropped.
     Suggest { query: String, round: u64 },
     /// What a pasted link (a `Link::Song` or `Link::Resolve`) stands for.
@@ -191,7 +193,7 @@ impl Req {
             Req::ArtistVideos(_) => "Finding live shows and videos",
             Req::Explore(_) => "Loading new",
             Req::Mood(_) => "Loading the category",
-            Req::Search(_) | Req::SearchIn { .. } => "Search",
+            Req::Search(_) | Req::SearchIn { .. } | Req::SearchMore { .. } => "Search",
             Req::Suggest { .. } => "Suggest",
             Req::ForgetSearch(_) => "Removing the search",
             Req::Album { .. } => "Loading album",
@@ -270,13 +272,28 @@ pub struct Explore {
     pub moods: Vec<ytm::MoodGroup>,
 }
 
+/// A search's song or video list, whose pages turn over independently.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SearchSection {
+    Songs,
+    Videos,
+}
+
 pub struct SearchResults {
     pub query: String,
     /// All of YouTube Music, or just your library or your uploads.
     pub scope: ytm::Scope,
     pub tracks: Vec<Track>,
+    /// The token for the songs after these, while YouTube Music has more.
+    pub tracks_more: Option<String>,
+    /// Whether those songs are on their way.
+    pub tracks_more_loading: bool,
     /// Videos, including uploads that have no song version (remixes, live sets).
     pub videos: Vec<Track>,
+    /// The token for the videos after these, while YouTube Music has more.
+    pub videos_more: Option<String>,
+    /// Whether those videos are on their way.
+    pub videos_more_loading: bool,
     pub albums: Vec<Card>,
     pub artists: Vec<Card>,
     pub playlists: Vec<Card>,
@@ -440,6 +457,8 @@ pub enum Resp {
     Search(SearchResults),
     /// A search of your library or your uploads (`SearchResults::scope`).
     SearchIn(SearchResults),
+    /// The next page of a search's songs or videos; `token` is the page it was asked by.
+    SearchMore { query: String, scope: ytm::Scope, section: SearchSection, token: String, tracks: Vec<Track>, continuation: Option<String> },
     /// `None`: this video can't be shown; the picture stays.
     VideoStream { video_id: String, max_height: u32, stream: Option<innertube::VideoStream> },
     Suggest { query: String, round: u64, terms: Vec<ytm::Suggestion>, hits: Vec<Card> },
@@ -564,6 +583,7 @@ impl Resp {
                 | Resp::Channels(_)
                 | Resp::ServerQueue(_)
                 | Resp::SearchIn(_)
+                | Resp::SearchMore { .. }
                 | Resp::Liked { .. }
                 | Resp::SongRating { .. }
                 | Resp::LikeProgress { .. }
@@ -1234,6 +1254,11 @@ impl Backend {
             Req::Subscribe { channel_id, on } => Some((channel_id.clone(), *on)),
             _ => None,
         };
+        // A search's next page always answers as `Resp::SearchMore`, so its list stops waiting.
+        let search_more = match &req {
+            Req::SearchMore { query, scope, section, token } => Some((query.clone(), *scope, *section, token.clone())),
+            _ => None,
+        };
         let this = self.clone();
         let t0 = std::time::Instant::now();
         let epoch = self.api.epoch();
@@ -1275,6 +1300,14 @@ impl Backend {
                 }
                 !stale
             });
+            // One that failed (or was dropped as the previous account's) ends that list
+            // where it is, rather than asking again while its end is in view; refreshing the
+            // search starts it over.
+            if let Some((query, scope, section, token)) = search_more
+                && !matches!(resp, Some(Resp::SearchMore { .. }))
+            {
+                let _ = this.tx.send(Resp::SearchMore { query, scope, section, token, tracks: Vec::new(), continuation: None });
+            }
             if let Some(resp) = resp {
                 let resp = match scope {
                     Some(scope) => Resp::ForListening(scope, Box::new(resp)),
@@ -1352,6 +1385,10 @@ impl Backend {
                 Req::Mood(params) => Resp::Mood(ytm::mood(api, &params, me).await?),
                 Req::Search(query) => self.search(query, me).await?,
                 Req::SearchIn { query, scope } => Resp::SearchIn(Self::search_in(ytm::search_in(api, &query, scope).await?, query, scope)),
+                Req::SearchMore { query, scope, section, token } => {
+                    let page = ytm::search_more(api, &token, me).await?;
+                    Resp::SearchMore { query, scope, section, token, tracks: page.tracks, continuation: page.continuation }
+                }
                 Req::Suggest { query, round } => {
                     let (terms, hits) = ytm::suggestions(api, &query, me).await?;
                     Resp::Suggest { query, round, terms: terms.into_iter().take(8).collect(), hits }
@@ -1982,18 +2019,23 @@ impl Backend {
             (shows.unwrap_or_default(), episodes.unwrap_or_default())
         };
         let (t, v, al, ar, pl, cm, (podcasts, episodes)) = tokio::join!(
-            ytm::search_songs(api, &query, me),
-            ytm::search_videos(api, &query, me),
+            ytm::search_songs_page(api, &query, me),
+            ytm::search_videos_page(api, &query, me),
             ytm::search_cards(api, &query, ytm::Filter::Albums, me),
             ytm::search_cards(api, &query, ytm::Filter::Artists, me),
             ytm::search_cards(api, &query, ytm::Filter::Playlists, me),
             ytm::search_cards(api, &query, ytm::Filter::Community, me),
             podcasts,
         );
+        let (t, v) = (t?, v.unwrap_or_default());
         Ok(Resp::Search(SearchResults {
             scope: ytm::Scope::Everywhere,
-            tracks: t?,
-            videos: v.unwrap_or_default(),
+            tracks: t.tracks,
+            tracks_more: t.continuation,
+            tracks_more_loading: false,
+            videos: v.tracks,
+            videos_more: v.continuation,
+            videos_more_loading: false,
             albums: al.unwrap_or_default(),
             artists: ar.unwrap_or_default(),
             playlists: pl.unwrap_or_default(),
@@ -2009,7 +2051,22 @@ impl Backend {
     /// songs apart from videos, and the pages it found by kind.
     fn search_in(found: ytm::ScopedResults, query: String, scope: ytm::Scope) -> SearchResults {
         let (videos, tracks) = found.tracks.into_iter().partition(|t| t.video);
-        let mut r = SearchResults { query, scope, tracks, videos, albums: Vec::new(), artists: Vec::new(), playlists: Vec::new(), community: Vec::new(), podcasts: Vec::new(), episodes: found.episodes };
+        let mut r = SearchResults {
+            query,
+            scope,
+            tracks,
+            tracks_more: None,
+            tracks_more_loading: false,
+            videos,
+            videos_more: None,
+            videos_more_loading: false,
+            albums: Vec::new(),
+            artists: Vec::new(),
+            playlists: Vec::new(),
+            community: Vec::new(),
+            podcasts: Vec::new(),
+            episodes: found.episodes,
+        };
         for c in found.cards {
             match &c.target {
                 Target::Artist(_) => r.artists.push(c),
@@ -3303,11 +3360,15 @@ impl Backend {
             log::info!("hi-res: no copy of \"{}\" on {} source(s)", track.title, sources.len());
             return None;
         };
+        Some(Self::addon_stream(found))
+    }
+
+    fn addon_stream(found: hires::Stream) -> ResolvedStream {
         let (media, starts) = match found.segments {
             Some((urls, starts)) => (stream::Media::Segments(urls), Some(starts)),
             None => (stream::Media::File(found.url), None),
         };
-        Some(ResolvedStream {
+        ResolvedStream {
             media,
             starts,
             size: found.size,
@@ -3319,7 +3380,7 @@ impl Backend {
             ranging: stream::Ranging::Header,
             data: found.data,
             selection: Some(RefreshSelection::Addon(found.selection)),
-        })
+        }
     }
 
     /// Monochrome's copy of `track` from the servers `which` names: the ones the
@@ -3500,11 +3561,8 @@ impl Backend {
     /// After playback starts, opportunistically look for a finer copy from the
     /// configured music sources (addons, Monochrome servers the listener added,
     /// Monochrome's built-in streamer, or JioSaavn) and upgrade the playing stream in
-    /// place — whether playback started on YouTube or on a provider's own copy. Every
-    /// source is asked at once and every answer is waited for, so a copy that answers
-    /// late (a cold addon resolve) still counts; the swap happens only when the best
-    /// answer sits strictly above the tier already playing, so a same-rung answer never
-    /// restarts the download for nothing.
+    /// place. Prepare useful answers as they arrive. A cold addon can still
+    /// improve the copy later if it offers a higher quality tier.
     async fn try_upgrade_hires(&self, video_id: String, generation: u64, track: Track, fresh: bool) {
         if self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation {
             return;
@@ -3541,67 +3599,66 @@ impl Backend {
         let _guard = UpgradeGuard { backend: self, generation };
 
         let started = std::time::Instant::now();
-        // Every source is asked at once, the way `resolve` races them, and each keeps
-        // its own wait (the addons' `UPGRADE_ADDON_WAIT`, the providers'
-        // `UPGRADE_WAIT`): a slow addon must not keep a faster provider from
-        // answering, and the song keeps playing from what's already running while
-        // this waits. The first answer isn't taken as final — a slower source can hold
-        // a finer copy (a hi-res addon resolving cold while a provider's MP3 answered
-        // in a moment), so every answer is collected and the best rung wins.
+        // Open each useful answer as it comes in. Slower lookups stay alive
+        // so a better copy can still replace the one that starts first.
+        let (send, mut answers) = tokio::sync::mpsc::unbounded_channel();
         let mut asks = tokio::task::JoinSet::new();
         for (kind, on) in sources {
             if !on || kind == MusicSource::Youtube {
                 continue;
             }
             let (this, track) = (self.clone(), track.clone());
+            let send = send.clone();
             asks.spawn(async move {
-                let found = match kind {
-                    MusicSource::Addons => {
-                        let clients = this.hires.read().unwrap().clone();
-                        if clients.is_empty() {
-                            return None;
+                if kind == MusicSource::Addons {
+                    let clients = this.hires.read().unwrap().clone();
+                    let atmos = this.atmos.load(Ordering::Relaxed);
+                    let deadline = tokio::time::Instant::now() + UPGRADE_ADDON_WAIT;
+                    let (_tasks, mut found) = hires::lookup_tasks(&this.http(), &clients, &track, atmos, deadline, hires::Lookup::Upgrade { fresh });
+                    while let Ok(Some(stream)) = tokio::time::timeout_at(deadline, found.recv()).await {
+                        if send.send((Source::HiRes, Self::addon_stream(stream))).is_err() {
+                            break;
                         }
-                        this.from_hires(&clients, &track, hires::Lookup::Upgrade { fresh }).await.map(|s| (Source::HiRes, s))
                     }
+                    return;
+                }
+                let found = match kind {
                     MusicSource::MonoServers => tokio::time::timeout(UPGRADE_WAIT, this.from_mono(providers::Which::Added, &track)).await.ok().flatten().map(|s| (Source::Provider(kind), s)),
                     MusicSource::Monochrome => tokio::time::timeout(UPGRADE_WAIT, this.from_mono(providers::Which::Builtin, &track)).await.ok().flatten().map(|s| (Source::Provider(kind), s)),
                     MusicSource::JioSaavn => tokio::time::timeout(UPGRADE_WAIT, this.from_jiosaavn(&track)).await.ok().flatten().map(|s| (Source::Provider(kind), s)),
-                    MusicSource::Youtube => return None,
+                    MusicSource::Youtube | MusicSource::Addons => return,
                 };
-                found.map(|s| (kind, s))
+                if let Some(answer) = found {
+                    let _ = send.send(answer);
+                }
             });
         }
-        let mut best: Option<(MusicSource, Source, ResolvedStream)> = None;
-        while let Some(joined) = asks.join_next().await {
-            let Some((kind, (source, s))) = joined.ok().flatten() else { continue };
-            let Some(info) = s.info.as_ref() else { continue };
-            log::info!("{video_id}: {} offers {} ({})", kind.label(), info.badge(), info.source);
-            let better = best.as_ref().and_then(|(_, _, b)| b.info.as_ref()).map(hires::Info::rung).unwrap_or(0) < info.rung();
-            if better || best.is_none() {
-                best = Some((kind, source, s));
-            }
-        }
-        let (source, stream_res) = match best {
-            Some((_, source, s)) => (source, s),
-            None => {
-                log::info!("{video_id}: no hi-res source or provider has a copy ({:.1}s)", started.elapsed().as_secs_f32());
+        drop(send);
+        loop {
+            if self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation {
                 return;
             }
-        };
-
-        // A copy no finer than the one playing would restart the download and stutter
-        // the song for nothing the ear can hear: the swap is only for a strictly higher
-        // rung of the ladder.
-        if stream_res.info.as_ref().map(hires::Info::rung).unwrap_or(0) <= playing_rung {
-            log::info!("{video_id}: the best late copy is no finer than what's playing; keeping it ({:.1}s)", started.elapsed().as_secs_f32());
-            return;
+            let (source, stream_res) = match tokio::time::timeout(std::time::Duration::from_millis(250), answers.recv()).await {
+                Ok(Some(answer)) => answer,
+                Ok(None) => break,
+                Err(_) => continue,
+            };
+            let playing_rung = self.current.lock().unwrap().as_ref()
+                .and_then(|(_, shared)| shared.info.as_ref()).map_or(0, hires::Info::rung);
+            let rung = stream_res.info.as_ref().map_or(0, hires::Info::rung);
+            if rung > playing_rung {
+                self.install_upgrade(&video_id, generation, source, stream_res).await;
+                log::debug!("hi-res upgrade candidate handled after {:?}", started.elapsed());
+            }
         }
+    }
 
+    async fn install_upgrade(&self, video_id: &str, generation: u64, source: Source, stream_res: ResolvedStream) {
         if self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation {
             log::debug!("hi-res upgrade for {video_id} dropped: generation changed");
             return;
         }
-        if self.reverted.lock().unwrap().contains(&video_id) {
+        if self.reverted.lock().unwrap().contains(video_id) {
             log::debug!("hi-res upgrade for {video_id} dropped: reverted to YouTube");
             return;
         }
@@ -3617,7 +3674,7 @@ impl Backend {
             Shared::from_bytes_with_format(data, s.duration_ms, s.loudness_db, s.format.clone(), s.info.clone())
         } else {
             let shared = s.buffer(false);
-            let refresh = Some(self.refresher(source, &video_id, &s));
+            let refresh = Some(self.refresher(source, video_id, &s));
             self.rt.spawn(stream::download(
                 self.http(),
                 s.media,
@@ -3629,20 +3686,48 @@ impl Backend {
             shared
         };
 
-        let pos = self.audio.status.position();
-        let sampled = std::time::Instant::now();
-        let is_playing = self.audio.status.playing.load(Ordering::Relaxed);
         let shared_decode = shared.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            let seekable = !pos.is_zero();
-            let mut d = stream::decoder(shared_decode.clone(), seekable)?;
-            let actual_pos = if is_playing { pos + sampled.elapsed() } else { pos };
+        let status = self.audio.status.clone();
+        let seek_revision = status.seek_revision.load(Ordering::Acquire);
+        let mut prepare = tokio::task::spawn_blocking(move || {
+            let dash = matches!(shared_decode.format, stream::Format::DashFlac { .. });
+            let seekable = dash || !status.position().is_zero();
+            let mut decoder = stream::decoder(shared_decode, seekable)?;
+            let mut at = status.position();
             if seekable {
-                rodio::Source::try_seek(&mut d, actual_pos).map_err(|e| anyhow::anyhow!("seek: {e}"))?;
+                rodio::Source::try_seek(&mut decoder, at).map_err(|e| anyhow::anyhow!("seek: {e}"))?;
             }
-            Ok::<_, anyhow::Error>((d, actual_pos, seekable))
-        })
-        .await;
+            if let stream::TrackDecoder::DashFlac(source) = &mut decoder {
+                // Keep the current audio playing until the target and the
+                // following fragment have arrived. Recheck the position after
+                // that wait, as it may now be in a different fragment.
+                for _ in 0..3 {
+                    source.warm_next()?;
+                    let live = status.position();
+                    if live.abs_diff(at) <= std::time::Duration::from_millis(100) {
+                        return Ok((decoder, at, seekable));
+                    }
+                    at = live;
+                    rodio::Source::try_seek(source.as_mut(), at).map_err(|e| anyhow::anyhow!("seek: {e}"))?;
+                }
+                anyhow::bail!("the DASH buffer could not catch up to playback");
+            }
+            Ok::<_, anyhow::Error>((decoder, at, seekable))
+        });
+        let deadline = tokio::time::Instant::now() + UPGRADE_ADDON_WAIT;
+        let res = loop {
+            tokio::select! {
+                result = &mut prepare => break result,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
+                    if self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation
+                        || tokio::time::Instant::now() >= deadline
+                    {
+                        shared.cancel();
+                        return;
+                    }
+                }
+            }
+        };
 
         let (decoder, actual_pos, seekable) = match res {
             Ok(Ok(tuple)) => tuple,
@@ -3663,14 +3748,16 @@ impl Backend {
         let mut current = self.current.lock().unwrap();
         let reverted = self.reverted.lock().unwrap();
         let still_finer = current.as_ref().is_some_and(|(id, playing)| {
-            *id == video_id && shared.info.as_ref().map_or(0, hires::Info::rung) > playing.info.as_ref().map_or(0, hires::Info::rung)
+            id == video_id && shared.info.as_ref().map_or(0, hires::Info::rung) > playing.info.as_ref().map_or(0, hires::Info::rung)
         });
-        if !still_finer || self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation || reverted.contains(&video_id) {
+        if !still_finer || self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation
+            || self.audio.status.seek_revision.load(Ordering::Acquire) != seek_revision || reverted.contains(video_id)
+        {
             shared.cancel();
             return;
         }
 
-        *current = Some((video_id, shared.clone()));
+        *current = Some((video_id.to_owned(), shared.clone()));
         if let Some(mut info) = shared.info.clone() {
             info.sample_rate = Some(rodio::Source::sample_rate(&decoder).get());
             info.channels = Some(rodio::Source::channels(&decoder).get() as u8);
