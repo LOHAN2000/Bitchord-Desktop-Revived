@@ -3239,6 +3239,13 @@ fn paint_instrumental(painter: &egui::Painter, cfg: &Cfg, b: &Block, xf: &Xf, t:
         // only one of them can be happening at a time.
         let k = ((t - b.start - i as f64 * step) / step).clamp(0.0, 1.0) as f32;
         let lit = k * k * (3.0 - 2.0 * k);
+        // The transparent card's beads go white over a white window: the same drop the
+        // lines' words get, under the resting bead before the lit one paints over it.
+        if cfg.shadow {
+            painter.circle_filled(c + vec2(0.0, 1.5), r, theme::with_alpha(Color32::BLACK, 0.65 * alpha));
+            painter.circle_filled(c + vec2(-0.9, 0.8), r, theme::with_alpha(Color32::BLACK, 0.30 * alpha));
+            painter.circle_filled(c + vec2(0.9, 0.8), r, theme::with_alpha(Color32::BLACK, 0.30 * alpha));
+        }
         painter.circle_filled(c, r, theme::with_alpha(Color32::WHITE, GAP_DOT_REST * alpha));
         if lit > 0.0 {
             painter.circle_filled(c, r, theme::with_alpha(cfg.active, lit * alpha));
