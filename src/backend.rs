@@ -4,6 +4,7 @@
 //! Playback resolution also lives here: resolve stream → start progressive download →
 //! build the decoder on a blocking thread → hand it to the audio engine.
 
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -3618,6 +3619,7 @@ impl Backend {
                 continue;
             }
             let (this, track) = (self.clone(), track.clone());
+            let video_id = video_id.clone();
             let send = send.clone();
             asks.spawn(async move {
                 if kind == MusicSource::Addons {
@@ -3625,14 +3627,26 @@ impl Backend {
                     let atmos = this.atmos.load(Ordering::Relaxed);
                     let deadline = tokio::time::Instant::now() + UPGRADE_ADDON_WAIT;
                     if this.hires_sequential.load(Ordering::Relaxed) {
-                        if let Some(stream) = hires::find_sequential(&this.http(), &clients, &track, atmos, deadline, hires::Lookup::Upgrade { fresh }).await {
-                            let _ = send.send((Source::HiRes, Self::addon_stream(stream)));
-                        }
+                        let _ = hires::find_sequential_with(&this.http(), &clients, &track, atmos, deadline, hires::Lookup::Upgrade { fresh }, |stream| {
+                            let (send, this, video_id) = (send.clone(), this.clone(), video_id.clone());
+                            async move {
+                                let (ack, result) = tokio::sync::oneshot::channel();
+                                if send.send((Source::HiRes, Self::addon_stream(stream), Some(ack))).is_err() {
+                                    return ControlFlow::Break(None);
+                                }
+                                match result.await {
+                                    Ok(true) => ControlFlow::Break(Some(())),
+                                    Ok(false) if this.audio.status.wanted_gen.load(Ordering::Relaxed) == generation
+                                        && !this.reverted.lock().unwrap().contains(&video_id) => ControlFlow::Continue(()),
+                                    _ => ControlFlow::Break(None),
+                                }
+                            }
+                        }).await;
                         return;
                     }
                     let (_tasks, mut found) = hires::lookup_tasks(&this.http(), &clients, &track, atmos, deadline, hires::Lookup::Upgrade { fresh });
                     while let Ok(Some(stream)) = tokio::time::timeout_at(deadline, found.recv()).await {
-                        if send.send((Source::HiRes, Self::addon_stream(stream))).is_err() {
+                        if send.send((Source::HiRes, Self::addon_stream(stream), None)).is_err() {
                             break;
                         }
                     }
@@ -3645,7 +3659,7 @@ impl Backend {
                     MusicSource::Youtube | MusicSource::Addons => return,
                 };
                 if let Some(answer) = found {
-                    let _ = send.send(answer);
+                    let _ = send.send((answer.0, answer.1, None));
                 }
             });
         }
@@ -3654,7 +3668,7 @@ impl Backend {
             if self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation {
                 return;
             }
-            let (source, stream_res) = match tokio::time::timeout(std::time::Duration::from_millis(250), answers.recv()).await {
+            let (source, stream_res, ack) = match tokio::time::timeout(std::time::Duration::from_millis(250), answers.recv()).await {
                 Ok(Some(answer)) => answer,
                 Ok(None) => break,
                 Err(_) => continue,
@@ -3662,21 +3676,27 @@ impl Backend {
             let playing_rung = self.current.lock().unwrap().as_ref()
                 .and_then(|(_, shared)| shared.info.as_ref()).map_or(0, hires::Info::rung);
             let rung = stream_res.info.as_ref().map_or(0, hires::Info::rung);
-            if rung > playing_rung {
-                self.install_upgrade(&video_id, generation, source, stream_res).await;
+            let installed = if rung > playing_rung {
+                let installed = self.install_upgrade(&video_id, generation, source, stream_res).await;
                 log::debug!("hi-res upgrade candidate handled after {:?}", started.elapsed());
+                installed
+            } else {
+                false
+            };
+            if let Some(ack) = ack {
+                let _ = ack.send(installed);
             }
         }
     }
 
-    async fn install_upgrade(&self, video_id: &str, generation: u64, source: Source, stream_res: ResolvedStream) {
+    async fn install_upgrade(&self, video_id: &str, generation: u64, source: Source, stream_res: ResolvedStream) -> bool {
         if self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation {
             log::debug!("hi-res upgrade for {video_id} dropped: generation changed");
-            return;
+            return false;
         }
         if self.reverted.lock().unwrap().contains(video_id) {
             log::debug!("hi-res upgrade for {video_id} dropped: reverted to YouTube");
-            return;
+            return false;
         }
 
         if let Some(info) = stream_res.info.as_ref() {
@@ -3739,7 +3759,7 @@ impl Backend {
                         || tokio::time::Instant::now() >= deadline
                     {
                         shared.cancel();
-                        return;
+                        return false;
                     }
                 }
             }
@@ -3750,12 +3770,12 @@ impl Backend {
             Ok(Err(e)) => {
                 shared.cancel();
                 log::warn!("failed to decode hi-res stream for {video_id} ({e:#}); continuing with standard quality");
-                return;
+                return false;
             }
             Err(e) => {
                 shared.cancel();
                 log::warn!("hi-res decoder task failed for {video_id} ({e:#}); continuing with standard quality");
-                return;
+                return false;
             }
         };
 
@@ -3770,7 +3790,7 @@ impl Backend {
             || self.audio.status.seek_revision.load(Ordering::Acquire) != seek_revision || reverted.contains(video_id)
         {
             shared.cancel();
-            return;
+            return false;
         }
 
         *current = Some((video_id.to_owned(), shared.clone()));
@@ -3790,6 +3810,7 @@ impl Backend {
         drop(reverted);
         drop(current);
         self.wake();
+        true
     }
 
     /// Upgrade the active song if it isn't reverted: the swap is worth it only when

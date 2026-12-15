@@ -13,6 +13,7 @@
 //! endpoint is built so the path lands before that query, not after it.
 
 use std::collections::{BTreeSet, HashMap};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -789,6 +790,14 @@ pub(crate) async fn find(http: &reqwest::Client, sources: &[Arc<Client>], track:
 }
 
 pub(crate) async fn find_sequential(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup) -> Option<Stream> {
+    find_sequential_with(http, sources, track, atmos, deadline, lookup, |stream| async move { ControlFlow::Break(Some(stream)) }).await
+}
+
+pub(crate) async fn find_sequential_with<T, F, Fut>(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup, mut accept: F) -> Option<T>
+where
+    F: FnMut(Stream) -> Fut,
+    Fut: std::future::Future<Output = ControlFlow<Option<T>>>,
+{
     for (index, client) in sources.iter().enumerate() {
         let now = tokio::time::Instant::now();
         let remaining = deadline.saturating_duration_since(now);
@@ -798,8 +807,12 @@ pub(crate) async fn find_sequential(http: &reqwest::Client, sources: &[Arc<Clien
         let budget = remaining / (sources.len() - index) as u32;
         log::info!("sequential: trying provider {}/{} ({}) for \"{}\"", index + 1, sources.len(), client.host(), track.title);
         if let Some(stream) = find(http, std::slice::from_ref(client), track, atmos, now + budget, lookup).await {
-            log::info!("sequential: selected {} for \"{}\"", client.host(), track.title);
-            return Some(stream);
+            if let ControlFlow::Break(accepted) = accept(stream).await {
+                if accepted.is_some() {
+                    log::info!("sequential: selected {} for \"{}\"", client.host(), track.title);
+                }
+                return accepted;
+            }
         }
     }
     None
@@ -1964,7 +1977,7 @@ mod tests {
 
     #[tokio::test]
     async fn sequential_addons_stop_or_fall_through_in_order() {
-        for (first_has_copy, lookup) in [(true, Lookup::Playback), (false, Lookup::Playback), (true, Lookup::Upgrade { fresh: false }), (false, Lookup::Upgrade { fresh: false })] {
+        for (first_has_copy, reject_first, lookup) in [(true, false, Lookup::Playback), (false, false, Lookup::Playback), (true, false, Lookup::Upgrade { fresh: false }), (false, false, Lookup::Upgrade { fresh: false }), (true, true, Lookup::Upgrade { fresh: false })] {
             let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
             let seen = requests.clone();
             let (base, server) = serve(move |path, origin| {
@@ -1986,12 +1999,23 @@ mod tests {
                 ..Default::default()
             };
             let http = reqwest::Client::builder().no_proxy().build().unwrap();
-            let found = find_sequential(&http, &sources, &track, false, tokio::time::Instant::now() + Duration::from_secs(8), lookup).await;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+            let found = if reject_first {
+                let mut attempts = 0;
+                let found = find_sequential_with(&http, &sources, &track, false, deadline, lookup, |stream| {
+                    attempts += 1;
+                    std::future::ready(if attempts > 1 { ControlFlow::Break(Some(stream)) } else { ControlFlow::Continue(()) })
+                }).await;
+                assert_eq!(attempts, 2);
+                found
+            } else {
+                find_sequential(&http, &sources, &track, false, deadline, lookup).await
+            };
             assert!(found.is_some());
             let seen = requests.lock().unwrap();
             assert!(seen.iter().any(|p| p == "/first/search"));
-            assert_eq!(seen.iter().any(|p| p.starts_with("/second/")), !first_has_copy);
-            if !first_has_copy {
+            assert_eq!(seen.iter().any(|p| p.starts_with("/second/")), !first_has_copy || reject_first);
+            if !first_has_copy || reject_first {
                 let first = seen.iter().position(|p| p == "/first/search").unwrap();
                 let second = seen.iter().position(|p| p == "/second/search").unwrap();
                 assert!(first < second);
