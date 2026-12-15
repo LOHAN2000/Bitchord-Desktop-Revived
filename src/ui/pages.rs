@@ -3446,6 +3446,12 @@ fn settings_sources(app: &mut App, ui: &mut Ui) {
             }
         });
         divider(ui);
+        setting_row(ui, "Sequential addon lookup", Some("Try enabled addons in order and stop at the first usable copy, instead of querying them together. Addon priority takes precedence over comparing quality across addons."), |ui| {
+            if toggle(ui, &mut app.hires_sequential, "Sequential addon lookup").changed() {
+                app.backend.set_hires_sequential(app.hires_sequential);
+            }
+        });
+        divider(ui);
         setting_row(ui, "Stats for nerds", Some("Show the codec, sample rate and bitrate of what's playing at the foot of the cover in Now playing, whatever the source."), |ui| {
             toggle(ui, &mut app.show_nerd_stats, "Stats for nerds");
         });

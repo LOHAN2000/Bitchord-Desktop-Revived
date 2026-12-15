@@ -808,6 +808,7 @@ pub struct App {
     hires_sources: Vec<String>,
     /// Each addon's on/off switch, parallel to [`Self::hires_sources`].
     hires_enabled: Vec<bool>,
+    hires_sequential: bool,
     /// The "+ Add a source" row is open.
     hires_adding: bool,
     /// What's typed in that row, before it's added.
@@ -1234,10 +1235,11 @@ impl App {
         // the last word whenever it exists — empty included, or removals would come
         // back from app.ron's older copy. app.ron is only the first run's, before
         // that file exists.
-        let (hires_source, hires_disabled_saved) = match crate::sources::load(backend.data_dir()) {
-            Some(s) => (s.hires_source, s.hires_disabled),
-            None => (get("hires_source").unwrap_or_default(), get("hires_disabled").unwrap_or_default()),
+        let (hires_source, hires_disabled_saved, hires_sequential) = match crate::sources::load(backend.data_dir()) {
+            Some(s) => (s.hires_source, s.hires_disabled, s.hires_sequential),
+            None => (get("hires_source").unwrap_or_default(), get("hires_disabled").unwrap_or_default(), get("hires_sequential").is_some_and(|v| v == "1")),
         };
+        backend.set_hires_sequential(hires_sequential);
         let hires_sources: Vec<String> = dedupe_hires(hires_source.lines().map(str::trim).filter(|l| !l.is_empty()));
         // The switched-off ones, saved as their links, survive reordering and removals.
         let hires_disabled: std::collections::HashSet<String> = hires_disabled_saved.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect();
@@ -1540,6 +1542,7 @@ impl App {
             signature_waiting: Default::default(),
             hires_sources,
             hires_enabled,
+            hires_sequential,
             hires_adding: false,
             hires_draft: String::new(),
             hires_focus: false,
@@ -3156,9 +3159,10 @@ impl eframe::App for App {
         let hires_disabled = hires_disabled.join("\n");
         // app.ron keeps its copy for a version that reads nothing else, but the
         // sources' own file is the one written to survive a kill mid-save.
-        crate::sources::store(self.backend.data_dir(), &crate::sources::Sources { hires_source: hires_source.clone(), hires_disabled: hires_disabled.clone() });
+        crate::sources::store(self.backend.data_dir(), &crate::sources::Sources { hires_source: hires_source.clone(), hires_disabled: hires_disabled.clone(), hires_sequential: self.hires_sequential });
         storage.set_string("hires_source", hires_source);
         storage.set_string("hires_disabled", hires_disabled);
+        storage.set_string("hires_sequential", b(self.hires_sequential));
         storage.set_string("prefer_atmos", b(self.prefer_atmos));
         storage.set_string("show_nerd_stats", b(self.show_nerd_stats));
         storage.set_string("disable_direct_stream", b(self.disable_direct_stream));

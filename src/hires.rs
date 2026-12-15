@@ -788,6 +788,23 @@ pub(crate) async fn find(http: &reqwest::Client, sources: &[Arc<Client>], track:
     lossless
 }
 
+pub(crate) async fn find_sequential(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup) -> Option<Stream> {
+    for (index, client) in sources.iter().enumerate() {
+        let now = tokio::time::Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            break;
+        }
+        let budget = remaining / (sources.len() - index) as u32;
+        log::info!("sequential: trying provider {}/{} ({}) for \"{}\"", index + 1, sources.len(), client.host(), track.title);
+        if let Some(stream) = find(http, std::slice::from_ref(client), track, atmos, now + budget, lookup).await {
+            log::info!("sequential: selected {} for \"{}\"", client.host(), track.title);
+            return Some(stream);
+        }
+    }
+    None
+}
+
 /// Keep lookup tasks alive while the caller consumes playable answers. Dropping
 /// the task set cancels pending requests when playback moves to another track.
 pub(crate) fn lookup_tasks(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup) -> (tokio::task::JoinSet<()>, tokio::sync::mpsc::UnboundedReceiver<Stream>) {
@@ -1943,6 +1960,44 @@ mod tests {
         next.await.unwrap();
         assert!(requests.try_recv().unwrap() >= extended);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn sequential_addons_stop_or_fall_through_in_order() {
+        for (first_has_copy, lookup) in [(true, Lookup::Playback), (false, Lookup::Playback), (true, Lookup::Upgrade { fresh: false }), (false, Lookup::Upgrade { fresh: false })] {
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = requests.clone();
+            let (base, server) = serve(move |path, origin| {
+                seen.lock().unwrap().push(path.clone());
+                let body = match path.as_str() {
+                    "/first/manifest.json" | "/second/manifest.json" => r#"{"id":"test"}"#.to_owned(),
+                    "/first/search" if !first_has_copy => r#"{"tracks":[]}"#.to_owned(),
+                    "/first/search" | "/second/search" => r#"{"tracks":[{"id":"song","title":"Test Song","artist":"Test Artist","quality":"Lossless"}]}"#.to_owned(),
+                    "/first/stream/song" | "/second/stream/song" => serde_json::json!({"url":format!("{origin}/song.flac"),"format":"flac","size":4096}).to_string(),
+                    "/song.flac" => "x".repeat(4096),
+                    _ => panic!("unexpected request: {path}"),
+                };
+                std::future::ready((200, body))
+            }).await;
+            let sources = ["first", "second"].map(|name| Arc::new(Client::new(&format!("{base}/{name}")).unwrap()));
+            let track = crate::model::Track {
+                title: "Test Song".into(),
+                artists: vec![crate::model::Link { name: "Test Artist".into(), id: None }],
+                ..Default::default()
+            };
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let found = find_sequential(&http, &sources, &track, false, tokio::time::Instant::now() + Duration::from_secs(8), lookup).await;
+            assert!(found.is_some());
+            let seen = requests.lock().unwrap();
+            assert!(seen.iter().any(|p| p == "/first/search"));
+            assert_eq!(seen.iter().any(|p| p.starts_with("/second/")), !first_has_copy);
+            if !first_has_copy {
+                let first = seen.iter().position(|p| p == "/first/search").unwrap();
+                let second = seen.iter().position(|p| p == "/second/search").unwrap();
+                assert!(first < second);
+            }
+            server.abort();
+        }
     }
 
     #[tokio::test]

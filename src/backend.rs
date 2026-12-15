@@ -990,6 +990,7 @@ pub struct Backend {
     visionos_hls: Arc<std::sync::atomic::AtomicBool>,
     /// The listener's hi-res addons, in the order their links were given.
     hires: Arc<std::sync::RwLock<Vec<Arc<hires::Client>>>>,
+    hires_sequential: Arc<std::sync::atomic::AtomicBool>,
     /// Music providers, ported from Mochy-Music: Monochrome's FLAC and JioSaavn's AAC.
     monochrome: Arc<providers::Monochrome>,
     jiosaavn: Arc<providers::JioSaavn>,
@@ -1070,7 +1071,7 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), hires: Default::default(), monochrome: Arc::new(providers::Monochrome::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), disable_direct: Default::default(), reverted: Default::default(), songs: Default::default(), batch: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), hires: Default::default(), hires_sequential: Default::default(), monochrome: Arc::new(providers::Monochrome::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), disable_direct: Default::default(), reverted: Default::default(), songs: Default::default(), batch: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -3355,7 +3356,12 @@ impl Backend {
         let atmos = self.atmos.load(Ordering::Relaxed);
         let http = self.http();
         let budget = if matches!(lookup, hires::Lookup::Upgrade { .. }) { UPGRADE_ADDON_WAIT } else { HIRES_WAIT };
-        let found = hires::find(&http, sources, track, atmos, tokio::time::Instant::now() + budget, lookup).await;
+        let deadline = tokio::time::Instant::now() + budget;
+        let found = if self.hires_sequential.load(Ordering::Relaxed) {
+            hires::find_sequential(&http, sources, track, atmos, deadline, lookup).await
+        } else {
+            hires::find(&http, sources, track, atmos, deadline, lookup).await
+        };
         let Some(found) = found else {
             log::info!("hi-res: no copy of \"{}\" on {} source(s)", track.title, sources.len());
             return None;
@@ -3531,6 +3537,10 @@ impl Backend {
         self.api.set_restricted(on && restricted);
     }
 
+    pub fn set_hires_sequential(&self, on: bool) {
+        self.hires_sequential.store(on, Ordering::Relaxed);
+    }
+
     /// Prefer a Dolby Atmos rendition from the hi-res sources when they offer one.
     pub fn set_prefer_atmos(&self, on: bool) {
         self.atmos.store(on, Ordering::Relaxed);
@@ -3614,6 +3624,12 @@ impl Backend {
                     let clients = this.hires.read().unwrap().clone();
                     let atmos = this.atmos.load(Ordering::Relaxed);
                     let deadline = tokio::time::Instant::now() + UPGRADE_ADDON_WAIT;
+                    if this.hires_sequential.load(Ordering::Relaxed) {
+                        if let Some(stream) = hires::find_sequential(&this.http(), &clients, &track, atmos, deadline, hires::Lookup::Upgrade { fresh }).await {
+                            let _ = send.send((Source::HiRes, Self::addon_stream(stream)));
+                        }
+                        return;
+                    }
                     let (_tasks, mut found) = hires::lookup_tasks(&this.http(), &clients, &track, atmos, deadline, hires::Lookup::Upgrade { fresh });
                     while let Ok(Some(stream)) = tokio::time::timeout_at(deadline, found.recv()).await {
                         if send.send((Source::HiRes, Self::addon_stream(stream))).is_err() {

@@ -17,6 +17,8 @@ pub struct Sources {
     pub hires_source: String,
     /// The links switched off, that survive reordering and removals.
     pub hires_disabled: String,
+    #[serde(default)]
+    pub hires_sequential: bool,
 }
 
 const FILE: &str = "sources.json";
