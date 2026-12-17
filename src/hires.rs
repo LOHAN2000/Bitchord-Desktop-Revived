@@ -105,7 +105,7 @@ pub struct Info {
 impl Info {
     pub fn lossless(&self) -> bool {
         match self.codec.trim().to_ascii_lowercase().as_str() {
-            "mp3" | "aac" | "opus" | "vorbis" | "ogg" | "mpeg" | "m4a" | "mp4a" => false,
+            "mp3" | "aac" | "opus" | "vorbis" | "ogg" | "mpeg" | "m4a" | "mp4a" | "unknown-mp4" => false,
             "flac" | "alac" | "wav" | "aiff" => true,
             _ => has_lossless_word(&self.quality),
         }
@@ -219,7 +219,20 @@ pub struct Selection {
     refreshed: bool,
 }
 
+/// Identifies one rendition on one configured addon (including its full link).
+/// Kept only in memory and never logged: provider links may contain credentials.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct CandidateKey {
+    base: String,
+    id: String,
+    atmos: bool,
+}
+
 impl Selection {
+    pub(crate) fn key(&self) -> CandidateKey {
+        self.client.candidate_key(&self.candidate, self.atmos)
+    }
+
     async fn invalidate(&self) {
         let key = (self.candidate.id.clone(), self.atmos);
         self.client.streams.lock().await.invalidate(&key, self.revision);
@@ -360,6 +373,10 @@ impl SearchCache {
 }
 
 impl Client {
+    fn candidate_key(&self, candidate: &Candidate, atmos: bool) -> CandidateKey {
+        CandidateKey { base: self.base.clone(), id: candidate.id.clone(), atmos }
+    }
+
     /// A client for whatever the listener pasted. `None` when it isn't an http(s) URL.
     pub fn new(raw: &str) -> Option<Self> {
         let base = normalize_base(raw);
@@ -611,10 +628,22 @@ impl Client {
             .or_else(|| number_before(&label, "kbps").map(|k| k as u32));
         let duration_ms = candidate.duration.map_or(0, |s| s as u64 * 1000);
         let atmos = candidate.atmos || json_is_atmos(&json);
+        // M4A is a container, not a codec. When the codec is omitted or
+        // ambiguous, inspect the actual MP4 audio sample entry before accepting
+        // it as lossless. Explicit AAC stays lossy; Atmos has its own policy.
+        let mut actual_codec = codec_name(&codec, &format);
+        if !atmos && matches!(&format, Format::File { hint: "m4a", .. })
+            && !matches!(codec.trim().to_ascii_lowercase().as_str(), "aac" | "mp4a" | "alac")
+        {
+            actual_codec = match probe_mp4_audio_codec(http, &stated_url).await? {
+                Some(codec) => codec,
+                None => anyhow::bail!("the addon's MP4 audio codec could not be verified"),
+            };
+        }
         let info = Info {
             source: manifest.name.clone().unwrap_or_else(|| host_of(&self.base)),
             host: host_of(&stated_url),
-            codec: codec_name(&codec, &format),
+            codec: actual_codec,
             quality: if quality.is_empty() { candidate.quality.clone() } else { quality },
             bitrate_kbps,
             sample_rate,
@@ -771,8 +800,12 @@ fn base_url_with(base: &str, segments: &[&str]) -> anyhow::Result<url::Url> {
 /// Bitchord addon as Monochrome too would only put the same questions to servers that
 /// answered as Bitchord addons.
 pub(crate) async fn find(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup) -> Option<Stream> {
+    find_excluding(http, sources, track, atmos, deadline, lookup, &[]).await
+}
+
+pub(crate) async fn find_excluding(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup, excluded: &[CandidateKey]) -> Option<Stream> {
     let upgrade = matches!(lookup, Lookup::Upgrade { .. });
-    let (_tasks, mut found) = lookup_tasks(http, sources, track, atmos, deadline, lookup);
+    let (_tasks, mut found) = lookup_tasks_excluding(http, sources, track, atmos, deadline, lookup, excluded);
     let mut lossless: Option<Stream> = None;
     let mut held_at: Option<tokio::time::Instant> = None;
     loop {
@@ -803,13 +836,17 @@ pub(crate) async fn find(http: &reqwest::Client, sources: &[Arc<Client>], track:
 /// Keep lookup tasks alive while the caller consumes playable answers. Dropping
 /// the task set cancels pending requests when playback moves to another track.
 pub(crate) fn lookup_tasks(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup) -> (tokio::task::JoinSet<()>, tokio::sync::mpsc::UnboundedReceiver<Stream>) {
+    lookup_tasks_excluding(http, sources, track, atmos, deadline, lookup, &[])
+}
+
+fn lookup_tasks_excluding(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup, excluded: &[CandidateKey]) -> (tokio::task::JoinSet<()>, tokio::sync::mpsc::UnboundedReceiver<Stream>) {
     let mut tasks = tokio::task::JoinSet::new();
     let (send, found) = tokio::sync::mpsc::unbounded_channel();
     for client in sources.iter().cloned() {
-        let (http, track, send) = (http.clone(), track.clone(), send.clone());
+        let (http, track, send, excluded) = (http.clone(), track.clone(), send.clone(), excluded.to_vec());
         tasks.spawn(async move {
             match client.picks(&http, &track, atmos).await {
-                Ok(picks) => open_first(&http, &client, &picks, atmos, lookup, deadline, &send).await,
+                Ok(picks) => open_first_excluding(&http, &client, &picks, atmos, lookup, deadline, &send, &excluded).await,
                 Err(e) => log::info!("hi-res {}: \"{}\": {e:#}", client.host(), track.title),
             }
         });
@@ -825,9 +862,15 @@ pub(crate) fn lookup_tasks(http: &reqwest::Client, sources: &[Arc<Client>], trac
 /// beside each other for a race two of them are about to lose — an origin that
 /// proxies its own audio (rather than handing out a CDN link) exhausts under exactly
 /// that burst, and 503s for everyone until its pool recovers.
+#[cfg(test)]
 async fn open_first(http: &reqwest::Client, client: &Arc<Client>, candidates: &[Candidate], atmos: bool, lookup: Lookup, deadline: tokio::time::Instant, found: &tokio::sync::mpsc::UnboundedSender<Stream>) {
+    open_first_excluding(http, client, candidates, atmos, lookup, deadline, found, &[]).await;
+}
+
+async fn open_first_excluding(http: &reqwest::Client, client: &Arc<Client>, candidates: &[Candidate], atmos: bool, lookup: Lookup, deadline: tokio::time::Instant, found: &tokio::sync::mpsc::UnboundedSender<Stream>, excluded: &[CandidateKey]) {
     let rounds: &[bool] = if atmos { &[true, false] } else { &[false] };
-    let rows: Vec<_> = rounds.iter().flat_map(|&round| candidates.iter().filter(move |c| !atmos || c.atmos == round).take(STREAM_TRIES)).collect();
+    let rows: Vec<_> = rounds.iter().flat_map(|&round| candidates.iter().filter(move |c| !atmos || c.atmos == round).take(STREAM_TRIES))
+        .filter(|c| !excluded.contains(&client.candidate_key(c, atmos && c.atmos))).collect();
     let upgrade = matches!(lookup, Lookup::Upgrade { .. });
     let mut sent_lossless = false;
     for (index, candidate) in rows.iter().enumerate() {
@@ -1057,7 +1100,7 @@ fn format_of(codec: &str, container: &str, mime: &str, url: &str, label: &str) -
     if all.contains("flac") {
         return Some(file("flac", "audio/flac"));
     }
-    if (all.contains("alac") || ext == "m4a" || ext == "mp4" || mime.contains("mp4")) && has_lossless_word(label) {
+    if all.contains("alac") || ((ext == "m4a" || ext == "mp4" || mime.contains("mp4") || all.contains("m4a")) && has_lossless_word(label)) {
         return Some(file("m4a", "audio/mp4"));
     }
     if all.contains("wav") && !all.contains("wave") {
@@ -1098,7 +1141,8 @@ fn codec_name(codec: &str, format: &Format) -> String {
             "wav" => "WAV",
             "mp3" => "MP3",
             "ogg" => "VORBIS",
-            _ => "ALAC",
+            "m4a" => "M4A",
+            _ => "UNKNOWN",
         },
     }
     .to_owned()
@@ -1526,6 +1570,82 @@ fn login_url(request: &str, body: &str) -> Option<String> {
     url::Url::parse(request).ok()?.join(login).ok().map(String::from)
 }
 
+/// Read a bounded range and reject a server that ignores a nonzero offset.
+async fn mp4_range(http: &reqwest::Client, url: &str, start: u64, len: usize) -> anyhow::Result<Vec<u8>> {
+    let end = start.checked_add(len as u64 - 1).ok_or_else(|| anyhow::anyhow!("invalid MP4 range"))?;
+    let mut response = http.get(url).timeout(PROBE_TIMEOUT)
+        .header("User-Agent", agent()).header("Accept-Encoding", "identity")
+        .header("Range", format!("bytes={start}-{end}"))
+        .send().await.map_err(addon_err)?;
+    if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+        let range = response.headers().get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("bytes "))
+            .and_then(|v| v.split_once('-')).and_then(|(v, _)| v.parse::<u64>().ok());
+        anyhow::ensure!(range == Some(start), "the MP4 server returned the wrong range");
+    } else {
+        anyhow::ensure!(start == 0 && response.status() == reqwest::StatusCode::OK, "the MP4 server refused byte-range probing");
+    }
+    let mut data = Vec::with_capacity(len);
+    while data.len() < len {
+        let Some(chunk) = response.chunk().await.map_err(addon_err)? else { break };
+        let take = chunk.len().min(len - data.len());
+        data.extend_from_slice(&chunk[..take]);
+    }
+    Ok(data)
+}
+
+/// ISO BMFF may put moov before or after mdat. Walk top-level box headers using
+/// their lengths instead of downloading the entire file. Bound both work and
+/// memory, and require an unambiguous audio sample entry.
+async fn probe_mp4_audio_codec(http: &reqwest::Client, url: &str) -> anyhow::Result<Option<String>> {
+    const MAX_MOOV: usize = 4 * 1024 * 1024;
+    let mut offset = 0u64;
+    let mut data = mp4_range(http, url, offset, 256 * 1024).await?;
+    for _ in 0..32 {
+        if data.len() < 8 {
+            return Ok(None);
+        }
+        let raw = u32::from_be_bytes(data[..4].try_into()?) as u64;
+        let header_len = if raw == 1 { 16 } else { 8 };
+        let size = if raw == 1 {
+            if data.len() < 16 { return Ok(None); }
+            u64::from_be_bytes(data[8..16].try_into()?)
+        } else {
+            raw
+        };
+        if size < header_len {
+            return Ok(None);
+        }
+        if &data[4..8] == b"moov" {
+            let size = usize::try_from(size)?;
+            anyhow::ensure!(size <= MAX_MOOV, "the MP4 metadata is too large to probe");
+            if data.len() < size {
+                data = mp4_range(http, url, offset, size).await?;
+            }
+            if data.len() < size {
+                return Ok(None);
+            }
+            return Ok(crate::stream::mp4_audio_codec(&data[..size]).map(|codec| {
+                match codec {
+                    b"alac" => "ALAC".to_owned(),
+                    b"mp4a" => "AAC".to_owned(),
+                    _ => "UNKNOWN-MP4".to_owned(),
+                }
+            }));
+        }
+        offset = offset.checked_add(size).ok_or_else(|| anyhow::anyhow!("invalid MP4 box length"))?;
+        if size < data.len() as u64 {
+            data.drain(..size as usize);
+            if data.len() < 16 {
+                data = mp4_range(http, url, offset, 16).await?;
+            }
+        } else {
+            data = mp4_range(http, url, offset, 16).await?;
+        }
+    }
+    Ok(None)
+}
+
 /// How many bytes the stream holds, from a HEAD or a one-byte range request.
 async fn content_size(http: &reqwest::Client, url: &str) -> Option<u64> {
     if let Ok(response) = http.head(url).timeout(PROBE_TIMEOUT).header("User-Agent", agent()).send().await
@@ -1593,6 +1713,34 @@ mod tests {
             }
         });
         (base, server)
+    }
+
+    #[tokio::test]
+    async fn a_rejected_addon_candidate_does_not_hide_another_copy() {
+        let (base, server) = serve(move |path, origin| {
+            let body = match path.as_str() {
+                "/first/manifest.json" | "/second/manifest.json" => r#"{"id":"test"}"#.to_owned(),
+                "/first/search" | "/second/search" => r#"{"tracks":[{"id":"same","title":"Test Song","artist":"Test Artist","quality":"Lossless"}]}"#.to_owned(),
+                "/first/stream/same" | "/second/stream/same" => serde_json::json!({"url":format!("{origin}/song.flac"),"format":"flac","size":4096}).to_string(),
+                _ => panic!("unexpected request: {path}"),
+            };
+            std::future::ready((200, body))
+        }).await;
+        let first = Arc::new(Client::new(&format!("{base}/first")).unwrap());
+        let second = Arc::new(Client::new(&format!("{base}/second")).unwrap());
+        let track = crate::model::Track {
+            title: "Test Song".into(),
+            artists: vec![crate::model::Link { name: "Test Artist".into(), id: None }],
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let broken = find(&http, std::slice::from_ref(&first), &track, false, deadline, Lookup::Playback).await.unwrap();
+        let excluded = [broken.selection.key()];
+        let next = find_excluding(&http, &[first, second.clone()], &track, false,
+            tokio::time::Instant::now() + Duration::from_secs(5), Lookup::Playback, &excluded).await.unwrap();
+        assert!(next.selection.client.same_link(&second));
+        server.abort();
     }
 
     #[tokio::test]
@@ -2250,10 +2398,11 @@ mod tests {
             size: 1,
             duration_ms: 1,
         };
+        assert_eq!(info("ALAC", Some(44_100), Some(16)).badge(), "Lossless");
         assert_eq!(info("FLAC", Some(44_100), Some(16)).badge(), "Lossless");
         assert_eq!(info("FLAC", Some(96_000), Some(24)).badge(), "Hi-Res Lossless");
         assert_eq!(info("MP3", None, None).badge(), "High");
-        for codec in ["MP3", "AAC", "Opus", "Vorbis"] {
+        for codec in ["MP3", "AAC", "Opus", "Vorbis", "M4A", "MP4A", "UNKNOWN-MP4"] {
             let mislabeled = Info { quality: "Hi-Res Lossless".into(), ..info(codec, Some(96_000), Some(24)) };
             assert!(!mislabeled.lossless());
             assert_eq!(mislabeled.rung(), 0);

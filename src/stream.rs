@@ -188,6 +188,8 @@ pub struct Shared {
     pub format: Format,
     /// What the player can say about this stream, when its source reported it (addons).
     pub info: Option<crate::hires::Info>,
+    /// The exact addon rendition behind this buffer, for local playback retries.
+    pub(crate) addon_candidate: std::sync::OnceLock<crate::hires::CandidateKey>,
     /// A podcast feed's file (`Media::Feed`): MP3 mostly, which seeks by estimate,
     /// since an exact seek in MP3 reads every frame before the spot.
     pub feed: bool,
@@ -260,6 +262,7 @@ impl Shared {
             tempo: Arc::new(std::sync::OnceLock::new()),
             format,
             info,
+            addon_candidate: Default::default(),
             feed,
             segments,
             done: tokio::sync::watch::Sender::new(false),
@@ -1342,7 +1345,7 @@ fn mp4_moov(mut head: &[u8]) -> Option<&[u8]> {
 
 /// The selected sound track's sample-entry fourcc ("alac", "mp4a", ...): the file's own
 /// boxes, so eligibility never has to infer the codec from addon metadata.
-fn mp4_audio_codec(head: &[u8]) -> Option<&[u8]> {
+pub(crate) fn mp4_audio_codec(head: &[u8]) -> Option<&[u8]> {
     let moov = mp4_moov(head)?;
     let mut tracks = crate::video::boxes(moov).filter(|(k, trak)| {
         *k == b"trak" && crate::video::find(trak, &["mdia", "hdlr"]).and_then(|h| h.get(8..12)) == Some(b"soun")
@@ -1352,7 +1355,10 @@ fn mp4_audio_codec(head: &[u8]) -> Option<&[u8]> {
         return None;
     }
     let stsd = crate::video::find(trak, &["mdia", "minf", "stbl", "stsd"])?;
-    // version/flags and the entry count precede the first entry, whose fourcc follows its size.
+    // A container with several sample descriptions is ambiguous; require one.
+    if crate::video::be32(stsd, 4)? != 1 || crate::video::be32(stsd, 8)? < 8 {
+        return None;
+    }
     stsd.get(12..16)
 }
 
@@ -1790,6 +1796,29 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use rodio::Source;
+
+    #[test]
+    fn mp4_audio_sample_entry_distinguishes_alac_from_aac() {
+        fn atom(kind: &[u8; 4], contents: &[u8]) -> Vec<u8> {
+            let mut out = ((contents.len() + 8) as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(contents);
+            out
+        }
+        fn file(codec: &[u8; 4]) -> Vec<u8> {
+            let mut hdlr = vec![0; 12];
+            hdlr[8..12].copy_from_slice(b"soun");
+            let mut stsd = vec![0; 8];
+            stsd[7] = 1;
+            stsd.extend(atom(codec, &[]));
+            let minf = atom(b"minf", &atom(b"stbl", &atom(b"stsd", &stsd)));
+            let mut mdia = atom(b"hdlr", &hdlr);
+            mdia.extend(minf);
+            atom(b"moov", &atom(b"trak", &atom(b"mdia", &mdia)))
+        }
+        assert_eq!(super::mp4_audio_codec(&file(b"alac")), Some(b"alac".as_slice()));
+        assert_eq!(super::mp4_audio_codec(&file(b"mp4a")), Some(b"mp4a".as_slice()));
+    }
 
     #[test]
     fn float_pcm_keeps_hi_res_samples_without_sixteen_bit_quantization() {

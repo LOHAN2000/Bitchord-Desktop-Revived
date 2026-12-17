@@ -2523,7 +2523,10 @@ fn device_id_matches(a: Option<&str>, b: Option<&str>) -> bool {
 
 fn premature_lossless_end(pos: Duration, expected_ms: u64) -> bool {
     let tolerance_ms = 15_000u64.max(expected_ms / 10);
-    expected_ms > 0 && pos.as_millis().saturating_add(u128::from(tolerance_ms)) < u128::from(expected_ms)
+    // song_ms is the last sample timestamp rounded down to milliseconds.
+    // A complete stream's endpoint may be one millisecond later.
+    let endpoint_ms = pos.as_millis().saturating_add(1);
+    expected_ms > 0 && endpoint_ms.saturating_add(u128::from(tolerance_ms)) < u128::from(expected_ms)
 }
 
 /// Quieter than this (about -60 dBFS) is silence, for `silent_tail`.
@@ -5204,6 +5207,8 @@ mod tests {
         assert!(!premature_lossless_end(Duration::from_secs(175), 180_000));
         assert!(!premature_lossless_end(Duration::from_secs(12), 0));
         assert!(!premature_lossless_end(Duration::from_secs(180), 180_000));
+        assert!(!premature_lossless_end(Duration::from_millis(161_999), 180_000));
+        assert!(premature_lossless_end(Duration::from_millis(161_998), 180_000));
     }
 
     #[test]
