@@ -187,6 +187,8 @@ pub struct Shared {
     pub format: Format,
     /// What the player can say about this stream, when its source reported it (addons).
     pub info: Option<crate::hires::Info>,
+    /// The exact addon rendition behind this buffer, for local playback retries.
+    pub(crate) addon_candidate: std::sync::OnceLock<crate::hires::CandidateKey>,
     /// A podcast feed's file (`Media::Feed`): MP3 mostly, which seeks by estimate,
     /// since an exact seek in MP3 reads every frame before the spot.
     pub feed: bool,
@@ -259,6 +261,7 @@ impl Shared {
             tempo: Arc::new(std::sync::OnceLock::new()),
             format,
             info,
+            addon_candidate: Default::default(),
             feed,
             segments,
             done: tokio::sync::watch::Sender::new(false),

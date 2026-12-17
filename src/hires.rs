@@ -216,7 +216,20 @@ pub struct Selection {
     refreshed: bool,
 }
 
+/// Identifies one rendition on one configured addon (including its full link).
+/// Kept only in memory and never logged: provider links may contain credentials.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct CandidateKey {
+    base: String,
+    id: String,
+    atmos: bool,
+}
+
 impl Selection {
+    pub(crate) fn key(&self) -> CandidateKey {
+        self.client.candidate_key(&self.candidate, self.atmos)
+    }
+
     async fn invalidate(&self) {
         let key = (self.candidate.id.clone(), self.atmos);
         self.client.streams.lock().await.invalidate(&key, self.revision);
@@ -357,6 +370,10 @@ impl SearchCache {
 }
 
 impl Client {
+    fn candidate_key(&self, candidate: &Candidate, atmos: bool) -> CandidateKey {
+        CandidateKey { base: self.base.clone(), id: candidate.id.clone(), atmos }
+    }
+
     /// A client for whatever the listener pasted. `None` when it isn't an http(s) URL.
     pub fn new(raw: &str) -> Option<Self> {
         let base = normalize_base(raw);
@@ -760,8 +777,12 @@ fn base_url_with(base: &str, segments: &[&str]) -> anyhow::Result<url::Url> {
 /// Bitchord addon as Monochrome too would only put the same questions to servers that
 /// answered as Bitchord addons.
 pub(crate) async fn find(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup) -> Option<Stream> {
+    find_excluding(http, sources, track, atmos, deadline, lookup, &[]).await
+}
+
+pub(crate) async fn find_excluding(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup, excluded: &[CandidateKey]) -> Option<Stream> {
     let upgrade = matches!(lookup, Lookup::Upgrade { .. });
-    let (_tasks, mut found) = lookup_tasks(http, sources, track, atmos, deadline, lookup);
+    let (_tasks, mut found) = lookup_tasks_excluding(http, sources, track, atmos, deadline, lookup, excluded);
     let mut lossless: Option<Stream> = None;
     let mut held_at: Option<tokio::time::Instant> = None;
     loop {
@@ -789,29 +810,90 @@ pub(crate) async fn find(http: &reqwest::Client, sources: &[Arc<Client>], track:
     lossless
 }
 
+#[cfg(test)]
 pub(crate) async fn find_sequential(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup) -> Option<Stream> {
     find_sequential_with(http, sources, track, atmos, deadline, lookup, |stream| async move { ControlFlow::Break(Some(stream)) }).await
 }
 
-pub(crate) async fn find_sequential_with<T, F, Fut>(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup, mut accept: F) -> Option<T>
+#[cfg(test)]
+pub(crate) async fn find_sequential_with<T, F, Fut>(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup, accept: F) -> Option<T>
 where
     F: FnMut(Stream) -> Fut,
     Fut: std::future::Future<Output = ControlFlow<Option<T>>>,
 {
+    find_sequential_enabled_with(http, sources, track, atmos, deadline, lookup, &[], |_| true, accept).await
+}
+
+/// Search and mint one rendition at a time. Installation has its own bounded
+/// budget in Backend; time spent awaiting its acknowledgement is not charged
+/// against the discovery budget reserved for later rows and addons.
+pub(crate) async fn find_sequential_enabled_with<T, F, Fut, E>(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, mut deadline: tokio::time::Instant, lookup: Lookup, excluded: &[CandidateKey], enabled: E, mut accept: F) -> Option<T>
+where
+    F: FnMut(Stream) -> Fut,
+    Fut: std::future::Future<Output = ControlFlow<Option<T>>>,
+    E: Fn(&Client) -> bool,
+{
     for (index, client) in sources.iter().enumerate() {
+        if !enabled(client) {
+            continue;
+        }
         let now = tokio::time::Instant::now();
         let remaining = deadline.saturating_duration_since(now);
         if remaining.is_zero() {
             break;
         }
-        let budget = remaining / (sources.len() - index) as u32;
+        let mut addon_deadline = now + remaining / (sources.len() - index) as u32;
         log::info!("sequential: trying provider {}/{} ({}) for \"{}\"", index + 1, sources.len(), client.host(), track.title);
-        if let Some(stream) = find(http, std::slice::from_ref(client), track, atmos, now + budget, lookup).await {
-            if let ControlFlow::Break(accepted) = accept(stream).await {
-                if accepted.is_some() {
-                    log::info!("sequential: selected {} for \"{}\"", client.host(), track.title);
+        let Ok(Ok(picks)) = tokio::time::timeout_at(addon_deadline, client.picks(http, track, atmos)).await else { continue };
+        let rounds: &[bool] = if atmos { &[true, false] } else { &[false] };
+        let rows: Vec<_> = rounds.iter().flat_map(|&round| picks.iter().filter(move |c| !atmos || c.atmos == round).take(STREAM_TRIES))
+            .filter(|c| !excluded.contains(&client.candidate_key(c, atmos && c.atmos))).collect();
+        for (row, candidate) in rows.iter().enumerate() {
+            if !enabled(client) {
+                break;
+            }
+            if !matches!(tokio::time::timeout_at(addon_deadline, wait_for_quiet(&client.quiet_until)).await, Ok(Ok(()))) {
+                break;
+            }
+            if !enabled(client) {
+                break;
+            }
+            let remaining = addon_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let rows_left = (rows.len() - row) as u32;
+            let even_share = remaining / rows_left;
+            let budget = if matches!(lookup, Lookup::Upgrade { .. }) {
+                even_share.max(remaining.saturating_sub(Duration::from_secs(5) * (rows_left - 1)))
+            } else {
+                even_share
+            }.min(STREAM_TIMEOUT);
+            let result = tokio::time::timeout(budget, client.open(http, candidate, atmos && candidate.atmos, lookup)).await;
+            let stream = match result {
+                Ok(Ok(Some(stream))) if usable(&stream) => stream,
+                Ok(Err(e)) => {
+                    log::info!("hi-res {}: candidate {} skipped: {e:#}", client.host(), candidate.id);
+                    continue;
                 }
-                return accepted;
+                _ => continue,
+            };
+            if !enabled(client) {
+                break;
+            }
+            let prepared_at = tokio::time::Instant::now();
+            match accept(stream).await {
+                ControlFlow::Break(accepted) => {
+                    if accepted.is_some() {
+                        log::info!("sequential: selected {} for \"{}\"", client.host(), track.title);
+                    }
+                    return accepted;
+                }
+                ControlFlow::Continue(()) => {
+                    let preparation = prepared_at.elapsed();
+                    addon_deadline = addon_deadline + preparation;
+                    deadline = deadline + preparation;
+                }
             }
         }
     }
@@ -821,13 +903,17 @@ where
 /// Keep lookup tasks alive while the caller consumes playable answers. Dropping
 /// the task set cancels pending requests when playback moves to another track.
 pub(crate) fn lookup_tasks(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup) -> (tokio::task::JoinSet<()>, tokio::sync::mpsc::UnboundedReceiver<Stream>) {
+    lookup_tasks_excluding(http, sources, track, atmos, deadline, lookup, &[])
+}
+
+fn lookup_tasks_excluding(http: &reqwest::Client, sources: &[Arc<Client>], track: &crate::model::Track, atmos: bool, deadline: tokio::time::Instant, lookup: Lookup, excluded: &[CandidateKey]) -> (tokio::task::JoinSet<()>, tokio::sync::mpsc::UnboundedReceiver<Stream>) {
     let mut tasks = tokio::task::JoinSet::new();
     let (send, found) = tokio::sync::mpsc::unbounded_channel();
     for client in sources.iter().cloned() {
-        let (http, track, send) = (http.clone(), track.clone(), send.clone());
+        let (http, track, send, excluded) = (http.clone(), track.clone(), send.clone(), excluded.to_vec());
         tasks.spawn(async move {
             match client.picks(&http, &track, atmos).await {
-                Ok(picks) => open_first(&http, &client, &picks, atmos, lookup, deadline, &send).await,
+                Ok(picks) => open_first_excluding(&http, &client, &picks, atmos, lookup, deadline, &send, &excluded).await,
                 Err(e) => log::info!("hi-res {}: \"{}\": {e:#}", client.host(), track.title),
             }
         });
@@ -843,9 +929,15 @@ pub(crate) fn lookup_tasks(http: &reqwest::Client, sources: &[Arc<Client>], trac
 /// beside each other for a race two of them are about to lose — an origin that
 /// proxies its own audio (rather than handing out a CDN link) exhausts under exactly
 /// that burst, and 503s for everyone until its pool recovers.
+#[cfg(test)]
 async fn open_first(http: &reqwest::Client, client: &Arc<Client>, candidates: &[Candidate], atmos: bool, lookup: Lookup, deadline: tokio::time::Instant, found: &tokio::sync::mpsc::UnboundedSender<Stream>) {
+    open_first_excluding(http, client, candidates, atmos, lookup, deadline, found, &[]).await;
+}
+
+async fn open_first_excluding(http: &reqwest::Client, client: &Arc<Client>, candidates: &[Candidate], atmos: bool, lookup: Lookup, deadline: tokio::time::Instant, found: &tokio::sync::mpsc::UnboundedSender<Stream>, excluded: &[CandidateKey]) {
     let rounds: &[bool] = if atmos { &[true, false] } else { &[false] };
-    let rows: Vec<_> = rounds.iter().flat_map(|&round| candidates.iter().filter(move |c| !atmos || c.atmos == round).take(STREAM_TRIES)).collect();
+    let rows: Vec<_> = rounds.iter().flat_map(|&round| candidates.iter().filter(move |c| !atmos || c.atmos == round).take(STREAM_TRIES))
+        .filter(|c| !excluded.contains(&client.candidate_key(c, atmos && c.atmos))).collect();
     let upgrade = matches!(lookup, Lookup::Upgrade { .. });
     let mut sent_lossless = false;
     for (index, candidate) in rows.iter().enumerate() {
@@ -1614,6 +1706,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rejected_addon_candidate_does_not_hide_another_copy() {
+        let (base, server) = serve(move |path, origin| {
+            let body = match path.as_str() {
+                "/first/manifest.json" | "/second/manifest.json" => r#"{"id":"test"}"#.to_owned(),
+                "/first/search" | "/second/search" => r#"{"tracks":[{"id":"same","title":"Test Song","artist":"Test Artist","quality":"Lossless"}]}"#.to_owned(),
+                "/first/stream/same" | "/second/stream/same" => serde_json::json!({"url":format!("{origin}/song.flac"),"format":"flac","size":4096}).to_string(),
+                _ => panic!("unexpected request: {path}"),
+            };
+            std::future::ready((200, body))
+        }).await;
+        let first = Arc::new(Client::new(&format!("{base}/first")).unwrap());
+        let second = Arc::new(Client::new(&format!("{base}/second")).unwrap());
+        let track = crate::model::Track {
+            title: "Test Song".into(),
+            artists: vec![crate::model::Link { name: "Test Artist".into(), id: None }],
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let broken = find(&http, std::slice::from_ref(&first), &track, false, deadline, Lookup::Playback).await.unwrap();
+        let excluded = [broken.selection.key()];
+        let next = find_excluding(&http, &[first, second.clone()], &track, false,
+            tokio::time::Instant::now() + Duration::from_secs(5), Lookup::Playback, &excluded).await.unwrap();
+        assert!(next.selection.client.same_link(&second));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn manifest_rendition_is_deferred_unless_needed_for_startup() {
         let (media_hit, mut media_requests) = tokio::sync::mpsc::unbounded_channel();
         let (media, media_server) = serve(move |_, _| {
@@ -1972,6 +2092,61 @@ mod tests {
         *quiet.lock().await = Some(extended);
         next.await.unwrap();
         assert!(requests.try_recv().unwrap() >= extended);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sequential_upgrade_keeps_alternatives_and_discovery_time_after_rejection() {
+        let (base, server) = serve(move |path, origin| {
+            let body = match path.as_str() {
+                "/first/manifest.json" | "/second/manifest.json" => r#"{"id":"test"}"#.to_owned(),
+                "/first/search" => r#"{"tracks":[{"id":"broken","title":"Test Song","artist":"Test Artist","quality":"Lossless"},{"id":"other","title":"Test Song","artist":"Test Artist","quality":"Lossless"}]}"#.to_owned(),
+                "/second/search" => r#"{"tracks":[{"id":"good","title":"Test Song","artist":"Test Artist","quality":"Lossless"}]}"#.to_owned(),
+                "/first/stream/broken" | "/first/stream/other" | "/second/stream/good" =>
+                    serde_json::json!({"url":format!("{origin}/song.flac"),"format":"flac","size":4096}).to_string(),
+                _ => panic!("unexpected request: {path}"),
+            };
+            std::future::ready((200, body))
+        }).await;
+        let clients = ["first", "second"].map(|name| Arc::new(Client::new(&format!("{base}/{name}")).unwrap()));
+        let track = crate::model::Track {
+            title: "Test Song".into(),
+            artists: vec![crate::model::Link { name: "Test Artist".into(), id: None }],
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut tried = Vec::new();
+        let found = find_sequential_enabled_with(&http, &clients, &track, false,
+            tokio::time::Instant::now() + Duration::from_secs(2), Lookup::Upgrade { fresh: false }, &[],
+            |_| true, |stream| {
+                let id = stream.selection.candidate.id.clone();
+                tried.push(id.clone());
+                async move {
+                    if id == "broken" {
+                        // Preparation outlasts the initial deadline; the remaining
+                        // discovery budget is still available after rejection.
+                        tokio::time::sleep(Duration::from_millis(2100)).await;
+                        ControlFlow::Continue(())
+                    } else if id == "other" {
+                        ControlFlow::Continue(())
+                    } else {
+                        ControlFlow::Break(Some(stream))
+                    }
+                }
+            }).await.unwrap();
+        assert_eq!(tried, ["broken", "other", "good"]);
+        assert_eq!(found.selection.candidate.id, "good");
+
+        let disabled = std::sync::atomic::AtomicBool::new(false);
+        let found = find_sequential_enabled_with(&http, &clients, &track, false,
+            tokio::time::Instant::now() + Duration::from_secs(4), Lookup::Upgrade { fresh: false }, &[],
+            |client| client.same_link(&clients[0]) || !disabled.load(std::sync::atomic::Ordering::Relaxed),
+            |stream| {
+                assert!(stream.selection.client.same_link(&clients[0]));
+                disabled.store(true, std::sync::atomic::Ordering::Relaxed);
+                std::future::ready(ControlFlow::<Option<Stream>>::Continue(()))
+            }).await;
+        assert!(found.is_none());
         server.abort();
     }
 
